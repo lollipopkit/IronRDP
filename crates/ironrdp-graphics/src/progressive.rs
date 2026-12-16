@@ -20,12 +20,12 @@
 //! - [`rgba_to_ycbcr`]: ITU-R BT.601 color space conversion
 //!
 //! ## State management
-//! - [`TileState`]: per-codec-context tile coefficient and DAS sign storage
-//!   (~37 KB per tile)
-//! - [`SurfaceTiles`]: lazily-allocated tile grid for a surface
-//! - [`ProgressiveDecoder`]: high-level decoder maintaining per-context
-//!   progressive state and surface-scoped sub-band references, wired into the
-//!   EGFX `WireToSurface2Pdu` path
+//! - [`TileState`]: per-tile coefficient and DAS sign storage (~37 KB per tile)
+//! - [`SurfaceTiles`]: lazily-allocated tile grid for a surface, shared by every
+//!   codec context on it and kept until the surface is deleted or its tile grid
+//!   is resized
+//! - [`ProgressiveDecoder`]: high-level decoder maintaining surface-scoped tile
+//!   grids and sub-band references, wired into the EGFX `WireToSurface2Pdu` path
 //!
 //! # Progressive quantization
 //!
@@ -46,7 +46,7 @@ use ironrdp_pdu::codecs::rfx::progressive::{ComponentCodecQuant, ProgressiveCode
 use ironrdp_pdu::geometry::{ExclusiveRectangle, InclusiveRectangle};
 
 use crate::dwt_extrapolate::BandInfo;
-use crate::rectangle_processing::Region;
+use crate::rectangle_processing::{RectangleRuns, Region};
 use crate::rlgr::RlgrError;
 use crate::srl::{self, SrlError};
 
@@ -112,7 +112,7 @@ pub fn decode_first_pass(
     decode_first_pass_to_dwtq(data, prog_quant, use_reduce_extrapolate, coefficients, sign)?;
 
     // Apply base dequantization only after the progressive reconstruction.
-    dequantize_component_ccq(coefficients, base_quant, use_reduce_extrapolate);
+    dequantize_component_ccq(coefficients, base_quant, use_reduce_extrapolate, 0);
 
     Ok(())
 }
@@ -165,7 +165,8 @@ fn decode_first_pass_to_dwtq(
 ///
 /// # Errors
 ///
-/// Returns [`SrlError`] for a malformed or truncated SRL stream.
+/// Returns [`SrlError`] for a band whose SRL magnitude width, the previous
+/// bit position minus the current one, is outside 1 to 15 bits.
 /// See MS-RDPEGFX section 3.3.8.2.1.2.
 pub fn decode_upgrade_pass(
     srl_data: &[u8],
@@ -350,6 +351,20 @@ pub fn progressive_quantize(coefficients: &mut [i16], prog_quant: &ComponentCode
 ///
 /// Returns the number of bytes written to `output`.
 ///
+/// INVARIANT: In reduce-extrapolate mode every sample is within `-128..=128`, the level-shifted YCbCr range of
+/// MS-RDPRFX [3.1.8.1.3] Color Conversion (RGB to YCbCr) as [`rgba_to_ycbcr`] rounds it.
+/// Release builds clamp a sample outside it.
+/// The transform then stays within 9 * 128 * 16 = 18432 at the 12.4 precision it runs at, and past about 227 it would
+/// overflow an `i16`.
+/// The level-1 low band's corner is the largest value the transform works on, at 9 times the sample range, but it is
+/// not stored: the coefficients that are stored stay under 3.6 times the sample range, which is 3.6 * 128 * 16 = 7373
+/// at 12.4 and 29491 at the finest quantization, where each is scaled by 4.
+///
+/// In reduce-extrapolate mode the transform runs on 12.4 samples, and `base_quant` is raised by the same four bits so
+/// that the base quantization drops them again.
+/// The coefficients an upgrade pass takes ([`encode_upgrade_pass`]) have to come out of that same conversion and base
+/// quantization.
+///
 /// # Arguments
 /// - `coefficients`: spatial-domain coefficients (4096 i16, modified in-place)
 /// - `output`: output buffer for RLGR1-encoded data
@@ -361,8 +376,14 @@ pub fn progressive_quantize(coefficients: &mut [i16], prog_quant: &ComponentCode
 ///
 /// Panics if `coefficients` has fewer than 4096 elements.
 ///
+/// In a debug build it also panics if `use_reduce_extrapolate` is set and a sample lies outside -128..=128, the range
+/// color conversion produces.
+/// A release build saturates such a sample to the nearest end of the range instead.
+///
 /// # Errors
 /// Returns `RlgrError` if RLGR encoding fails.
+///
+/// [3.1.8.1.3]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdprfx/b550d1b5-f7d9-4a0c-9141-b3dca9d7f525
 pub fn encode_first_pass(
     coefficients: &mut [i16],
     output: &mut [u8],
@@ -376,6 +397,13 @@ pub fn encode_first_pass(
 
     // Step 1: Forward DWT
     if use_reduce_extrapolate {
+        debug_assert!(
+            coefficients[..COEFFICIENTS_PER_COMPONENT]
+                .iter()
+                .all(|sample| (-128..=128).contains(sample)),
+            "reduce-extrapolate samples must be within the level-shifted YCbCr range"
+        );
+        samples_to_fixed_point(&mut coefficients[..COEFFICIENTS_PER_COMPONENT]);
         crate::dwt_extrapolate::encode(coefficients, &mut temp);
     } else {
         crate::dwt::encode(coefficients, &mut temp);
@@ -394,15 +422,54 @@ pub fn encode_first_pass(
     crate::rlgr::encode(EntropyAlgorithm::Rlgr1, coefficients, output)
 }
 
+/// Fractional bits a sample carries through the reduce-extrapolate forward DWT and through either inverse DWT.
+///
+/// MS-RDPRFX [3.1.8.1.3] Color Conversion (RGB to YCbCr) gives the transform real-valued samples, and every lifting
+/// step halves, so a transform which keeps whole numbers drops detail at each step.
+/// MS-RDPRFX [4.2.4.3] Inverse Quantization/DWT says Microsoft RDP 7.1 and 8.0 run the inverse DWT and the color
+/// conversion on 11.5 fixed-point integers and RDP 8.1 on 12.4.
+/// This is 12.4, because MS-RDPEGFX [3.2.8.1.2.2] Reduce-Extrapolate Method lets the extrapolated 65th coefficient
+/// lie outside the pixel range, and in two dimensions the forward transform's level-1 corner reaches nine times the
+/// sample range, which overflows an `i16` at 11.5.
+/// For tiles of 8-bit samples quantized with factors up to 13 on every band, every value either inverse DWT stores
+/// fits an `i16` at 12.4 too, and the base tables of the Microsoft protocol test suite's encoder go no higher than 10.
+/// Past that, the reduce-extrapolate inverse can reach the limit at a tile corner, and it saturates there; for the
+/// original-DWT inverse no bound decides, and a search over full-contrast tiles found no value that wraps at factor 15.
+///
+/// [3.1.8.1.3]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdprfx/b550d1b5-f7d9-4a0c-9141-b3dca9d7f525
+/// [4.2.4.3]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdprfx/140ad8fb-24fb-4170-a0d0-7cfab9eac8b3
+/// [3.2.8.1.2.2]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpegfx/f6cbf151-d83e-4f7a-a290-809e376f7722
+const SAMPLE_FRACTION_BITS: u8 = 4;
+
+/// Moves each sample to [`SAMPLE_FRACTION_BITS`] fractional bits, saturating one outside `-128..=128` first.
+///
+/// The clamp has to come ahead of the shift, because the shift drops the high bits of a sample outside -2048..=2047,
+/// and at 12.4 a sample past about 227 would send the level-1 corner of the transform past an `i16`.
+/// The `debug_assert` in [`encode_first_pass`] keeps a test build from passing such a sample in, so the tests call this
+/// directly.
+#[cfg_attr(feature = "__test", visibility::make(pub))]
+fn samples_to_fixed_point(samples: &mut [i16]) {
+    for sample in samples {
+        *sample = (*sample).clamp(-128, 128) << SAMPLE_FRACTION_BITS;
+    }
+}
+
 /// Base quantization using `ComponentCodecQuant` (progressive format).
 ///
 /// Each band is divided by `2^(quant_value - 6)` and rounded. This is the
 /// scale specified by MS-RDPRFX section 3.1.8.1.5.
+/// In reduce-extrapolate mode the coefficients carry [`SAMPLE_FRACTION_BITS`] fractional bits, which the same rounding
+/// removes.
 fn quantize_component_ccq(coefficients: &mut [i16], quant: &ComponentCodecQuant, use_reduce_extrapolate: bool) {
+    let fraction_bits = if use_reduce_extrapolate {
+        SAMPLE_FRACTION_BITS
+    } else {
+        0
+    };
     let bands = get_band_layout(use_reduce_extrapolate);
 
     for (band_idx, band) in bands.iter().enumerate() {
-        let q = quant.for_band(band_idx);
+        let q = quant.for_band(band_idx) + fraction_bits;
         let start = band.offset;
         let end = start + band.count();
 
@@ -431,7 +498,15 @@ fn quantize_component_ccq(coefficients: &mut [i16], quant: &ComponentCodecQuant,
 /// non-zero DAS positions) representing the refinement.
 ///
 /// # Arguments
-/// - `coefficients`: current full-resolution DWT coefficients for this component
+/// - `coefficients`: current full-resolution DWT coefficients for this component, base-quantized; in
+///   reduce-extrapolate mode they come out of the 12.4 conversion and the raised base quantization of
+///   [`encode_first_pass`], which this crate doesn't expose on its own yet, so no caller in the repository drives an
+///   upgrade pass in that mode.
+///   The public functions can't recover them from a first pass either:
+///   [`decode_first_pass`] returns coefficients dequantized by the base quantization, and the function that quantizes
+///   them again isn't public.
+///   Whole-number coefficients from the public forward transform aren't the same values, and an upgrade that uses them
+///   can miss refinement bits.
 /// - `prev_coefficients`: coefficients as reconstructed from the previous pass
 /// - `prev_prog_quant`: BitPos values from the previous pass
 /// - `curr_prog_quant`: BitPos values for this upgrade pass
@@ -558,11 +633,17 @@ pub fn rgba_to_ycbcr(pixels: &[u8], y_out: &mut [i16], cb_out: &mut [i16], cr_ou
 /// Each band is multiplied by `2^(quant_value - 6)` and rounded. Uses
 /// `for_band()` to map band indices to quant values, which handles the
 /// progressive nibble ordering.
-fn dequantize_component_ccq(coefficients: &mut [i16], quant: &ComponentCodecQuant, use_reduce_extrapolate: bool) {
+/// The coefficients come out with `fraction_bits` fractional bits, which the same shift adds.
+fn dequantize_component_ccq(
+    coefficients: &mut [i16],
+    quant: &ComponentCodecQuant,
+    use_reduce_extrapolate: bool,
+    fraction_bits: u8,
+) {
     let bands = get_band_layout(use_reduce_extrapolate);
 
     for (band_idx, band) in bands.iter().enumerate() {
-        let q = quant.for_band(band_idx);
+        let q = quant.for_band(band_idx) + fraction_bits;
         let start = band.offset;
         let end = start + band.count();
 
@@ -666,20 +747,28 @@ fn clamp_u8(value: i64) -> u8 {
     value.clamp(0, 255) as u8
 }
 
-/// ITU-R BT.601 YCbCr to RGB with 16-bit fixed point.
+/// ITU-R BT.601 YCbCr to RGB with 16-bit fixed-point coefficients, from samples carrying [`SAMPLE_FRACTION_BITS`]
+/// fractional bits.
+/// The descale rounds a half up, which matches the sample image of [MS-RDPRFX] 4.2.4.4 Inverse Color Conversion more
+/// closely than truncating does.
+///
+/// [MS-RDPRFX]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdprfx/62495a4a-a495-46ea-b459-5cde04c44549
 ///
 /// The samples come off the wire and can reach the full i16 range, where
 /// the fixed-point products overflow i32. Widening keeps the arithmetic
 /// exact for every input a tile can hold, and `clamp_u8` still bounds the
 /// result.
 fn ycbcr_to_rgb(y: i16, cb: i16, cr: i16) -> [u8; 3] {
-    let y = i64::from(y) + 128;
+    let shift = 16 + u32::from(SAMPLE_FRACTION_BITS);
+    let half = 1i64 << (shift - 1);
+
+    let y = (i64::from(y) + (128 << SAMPLE_FRACTION_BITS)) << 16;
     let cb = i64::from(cb);
     let cr = i64::from(cr);
 
-    let r = y + ((cr * 91881 + 32768) >> 16);
-    let g = y - ((cb * 22554 + cr * 46802 + 32768) >> 16);
-    let b = y + ((cb * 116130 + 32768) >> 16);
+    let r = (y + cr * 91881 + half) >> shift;
+    let g = (y - cb * 22554 - cr * 46802 + half) >> shift;
+    let b = (y + cb * 116130 + half) >> shift;
 
     [clamp_u8(r), clamp_u8(g), clamp_u8(b)]
 }
@@ -997,9 +1086,9 @@ impl TileState {
 
     /// Reconstruct the tile to spatial domain and write RGBA pixels.
     ///
-    /// Applies base dequantization and inverse DWT to each component, then
-    /// YCbCr-to-RGB color conversion. The pixel buffer receives 64x64 RGBA
-    /// pixels (16384 bytes).
+    /// Applies base dequantization and inverse DWT to each component, then YCbCr-to-RGB color conversion, with the
+    /// samples in 12.4 fixed point in between.
+    /// The pixel buffer receives 64x64 RGBA pixels (16384 bytes).
     ///
     /// # Panics
     ///
@@ -1015,9 +1104,9 @@ impl TileState {
         let mut temp = [0i16; COEFFICIENTS_PER_COMPONENT];
 
         // The progressive state remains in DecDwtQ form until all refinements are applied.
-        dequantize_component_ccq(&mut y_buf, &self.base_quant[0], self.use_reduce_extrapolate);
-        dequantize_component_ccq(&mut cb_buf, &self.base_quant[1], self.use_reduce_extrapolate);
-        dequantize_component_ccq(&mut cr_buf, &self.base_quant[2], self.use_reduce_extrapolate);
+        for (buffer, quant) in [&mut y_buf, &mut cb_buf, &mut cr_buf].into_iter().zip(&self.base_quant) {
+            dequantize_component_ccq(buffer, quant, self.use_reduce_extrapolate, SAMPLE_FRACTION_BITS);
+        }
 
         // Inverse DWT.
         if self.use_reduce_extrapolate {
@@ -1025,6 +1114,15 @@ impl TileState {
             crate::dwt_extrapolate::decode(&mut cb_buf, &mut temp);
             crate::dwt_extrapolate::decode(&mut cr_buf, &mut temp);
         } else {
+            // This inverse wraps rather than saturates, so at 12.4 every value it stores must fit an i16.
+            // That's bounded, not tested, for factors up to 13 on every band: Every stored value is the exact inverse
+            // of a tile of 8-bit samples plus each coefficient's quantization error times its weight, and that stays
+            // under the 2047 levels an i16 holds at 12.4.
+            // At 14 and 15 a search backs it, and the test
+            // the_original_dwt_inverse_doesnt_wrap_on_the_worst_tiles_a_search_found
+            // keeps the two worst tiles it found.
+            // UNTESTED: apart from those two tiles and the sample tile, no test covers it, so check it again before
+            // carrying more fractional bits or quantizing this path harder.
             let mut dwt_temp = [0i16; COEFFICIENTS_PER_COMPONENT];
             crate::dwt::decode(&mut y_buf, &mut dwt_temp);
             crate::dwt::decode(&mut cb_buf, &mut dwt_temp);
@@ -1055,7 +1153,7 @@ impl Default for TileState {
 
 /// Grid of progressive tiles for a single surface.
 ///
-/// Manages tile state for a surface identified by its codec context ID.
+/// Manages tile state for a surface, shared by every codec context on it.
 /// Tiles are lazily allocated on first access to avoid upfront memory
 /// cost for surfaces that only partially receive progressive updates.
 pub struct SurfaceTiles {
@@ -1063,7 +1161,7 @@ pub struct SurfaceTiles {
     pub tiles_wide: u16,
     /// Height of the surface in tiles.
     pub tiles_high: u16,
-    /// Whether the associated context uses reduce-extrapolate DWT.
+    /// DWT variant given to tiles that [`Self::get_or_create`] allocates; a first pass sets each tile's own.
     pub use_reduce_extrapolate: bool,
     /// Tile storage, indexed by `y_idx * tiles_wide + x_idx`.
     /// `None` entries haven't received any progressive data yet.
@@ -1249,17 +1347,14 @@ fn charge_region_clipping_work(used: &mut usize, units: usize) -> Result<(), Pro
     }
 }
 
-/// Per-context progressive state, identified by `(surface_id, codec_context_id)`.
-struct ProgressiveContext {
-    surface: SurfaceTiles,
-}
-
 /// High-level progressive bitmap decoder for EGFX WireToSurface2 processing.
 ///
-/// Maintains per-context progressive state and surface-scoped sub-band
-/// references across frames.
-/// MS-RDPEGFX section 3.3.1.1 associates each codec context with a surface, so
-/// two surfaces can reuse a codec context ID without sharing progressive state.
+/// Maintains progressive tile state and sub-band references per surface across
+/// frames. Windows moves a surface to a new codec context ID mid-session and
+/// keeps refining tiles, and REGION blocks reusing tiles sent earlier in the
+/// same frame, across that switch, so tile state cannot be split by codec
+/// context. FreeRDP likewise keeps one progressive tile grid per surface.
+/// Two surfaces never share progressive state.
 /// Feed it progressive bitmap data from `WireToSurface2Pdu.bitmap_data` and get
 /// back decoded RGBA tiles for compositing. Call [`Self::begin_frame`] and
 /// [`Self::end_frame`] around an RDPGFX frame so REGION blocks in separate
@@ -1285,22 +1380,20 @@ struct ProgressiveContext {
 /// }
 /// ```
 pub struct ProgressiveDecoder {
-    contexts: BTreeMap<(u16, u32), ProgressiveContext>,
+    surfaces: BTreeMap<u16, SurfaceTiles>,
     references: BTreeMap<SubBandDiffingTileKey, DecDwtQ>,
-    frame_tiles: BTreeMap<(u16, u32), BTreeSet<(u16, u16)>>,
+    frame_tiles: BTreeMap<u16, BTreeSet<(u16, u16)>>,
     frame_active: bool,
-    surface_context_flags: BTreeMap<u16, bool>,
 }
 
 impl ProgressiveDecoder {
-    /// Create a new progressive decoder with no context state.
+    /// Create a new progressive decoder with no surface state.
     pub fn new() -> Self {
         Self {
-            contexts: BTreeMap::new(),
+            surfaces: BTreeMap::new(),
             references: BTreeMap::new(),
             frame_tiles: BTreeMap::new(),
             frame_active: false,
-            surface_context_flags: BTreeMap::new(),
         }
     }
 
@@ -1323,14 +1416,15 @@ impl ProgressiveDecoder {
     ///
     /// # Arguments
     /// - `surface_id`: surface ID from the WireToSurface2Pdu
-    /// - `codec_context_id`: context ID from the WireToSurface2Pdu
+    /// - `codec_context_id`: context ID from the WireToSurface2Pdu; every context of a
+    ///   surface decodes into the same tile grid, so it does not select any state
     /// - `surface_width`: surface width in pixels (for tile grid sizing)
     /// - `surface_height`: surface height in pixels
     /// - `bitmap_data`: raw progressive block stream from the PDU
     pub fn decode_bitmap(
         &mut self,
         surface_id: u16,
-        codec_context_id: u32,
+        _codec_context_id: u32,
         surface_width: u16,
         surface_height: u16,
         bitmap_data: &[u8],
@@ -1339,66 +1433,29 @@ impl ProgressiveDecoder {
 
         let blocks = decode_progressive_stream(bitmap_data)?;
 
-        // Extract the band-layout flag from the CONTEXT block when present.
-        // Per MS-RDPEGFX 2.2.4.2 the SYNC + CONTEXT blocks establish a codec
-        // context once (keyed by `(surface_id, codec_context_id)`) and are not
-        // required to be
-        // repeated on subsequent frames that reference the same context.
-        // Real-world servers (xrdp, GNOME Remote Desktop) omit the CONTEXT
-        // block on every frame after the first one that established the
-        // context. The strict requirement rejected each of those frames with
-        // `MissingBlock("CONTEXT")`, freezing the image on the coarse first
-        // pass.
-        //
-        // Fall back to the value stored when the context was first created, then to the last
-        // one this surface described: Windows opens a new codec context id mid-session,
-        // deletes the previous one, and never repeats SYNC + CONTEXT, so a per-context lookup
-        // alone rejects the new context. The retained value is scoped to its surface and
-        // released with it. Only error when no source is available at all.
-        let signalled = blocks.iter().find_map(|block| match block {
-            ProgressiveBlock::Context(ctx) => Some(ctx.uses_reduce_extrapolate()),
-            _ => None,
-        });
-        if let Some(flag) = signalled {
-            self.surface_context_flags.insert(surface_id, flag);
-        }
-        let use_reduce_extrapolate = signalled
-            .or_else(|| {
-                self.contexts
-                    .get(&(surface_id, codec_context_id))
-                    .map(|c| c.surface.use_reduce_extrapolate)
-            })
-            .or_else(|| self.surface_context_flags.get(&surface_id).copied())
-            .ok_or(ProgressiveDecodeError::MissingBlock("CONTEXT"))?;
-
         // Direct users of the decoder get one self-contained frame per call.
         // The EGFX client brackets multiple payloads with begin_frame/end_frame.
         if !self.frame_active {
             self.frame_tiles.clear();
         }
 
-        let (contexts, references, all_frame_tiles) = (&mut self.contexts, &mut self.references, &mut self.frame_tiles);
+        let (surfaces, references, all_frame_tiles) = (&mut self.surfaces, &mut self.references, &mut self.frame_tiles);
 
-        // Get or create the context for this (surface_id, codec_context_id).
-        let context = match contexts.entry((surface_id, codec_context_id)) {
+        // Every codec context on a surface decodes into the surface's tile grid.
+        let surface = match surfaces.entry(surface_id) {
             Entry::Occupied(e) => e.into_mut(),
-            Entry::Vacant(e) => {
-                let surface = SurfaceTiles::new(surface_width, surface_height, use_reduce_extrapolate)?;
-                e.insert(ProgressiveContext { surface })
-            }
+            Entry::Vacant(e) => e.insert(SurfaceTiles::new(surface_width, surface_height, false)?),
         };
 
-        // If surface dimensions changed, reallocate the codec-context tile grid.
+        // If surface dimensions changed, reallocate the tile grid.
         let expected_wide = surface_width.div_ceil(TILE_DIM);
         let expected_high = surface_height.div_ceil(TILE_DIM);
-        let surface_resized =
-            context.surface.tiles_wide != expected_wide || context.surface.tiles_high != expected_high;
+        let surface_resized = surface.tiles_wide != expected_wide || surface.tiles_high != expected_high;
         if surface_resized {
-            context.surface = SurfaceTiles::new(surface_width, surface_height, use_reduce_extrapolate)?;
+            *surface = SurfaceTiles::new(surface_width, surface_height, false)?;
         }
-        context.surface.use_reduce_extrapolate = use_reduce_extrapolate;
 
-        let frame_tiles = all_frame_tiles.entry((surface_id, codec_context_id)).or_default();
+        let frame_tiles = all_frame_tiles.entry(surface_id).or_default();
         if surface_resized {
             frame_tiles.clear();
         }
@@ -1426,11 +1483,14 @@ impl ProgressiveDecoder {
                 _ => continue,
             };
 
+            // Each REGION names its own DWT variant (MS-RDPEGFX 2.2.4.2.1.5).
+            let use_reduce_extrapolate = region.uses_reduce_extrapolate();
+
             let mut region_tiles = BTreeMap::new();
             for tile_block in &region.tiles {
                 let tiles = decode_tile_block(
                     surface_id,
-                    &mut context.surface,
+                    surface,
                     references,
                     tile_block,
                     &region.quant_vals,
@@ -1465,25 +1525,30 @@ impl ProgressiveDecoder {
             }
 
             // REGION rectangles may be covered by tiles sent in an earlier REGION
-            // within the same frame, so clip them against every tile currently
-            // available for this frame rather than only the newly decoded tiles.
+            // within the same frame, including one sent under another codec context,
+            // so clip them against every tile this surface has received in the frame
+            // rather than only the newly decoded tiles.
+            charge_region_clipping_work(&mut region_clipping_work, clipping_region.rectangles.len())?;
+            let clipping_runs = RectangleRuns::new(&clipping_region.rectangles);
             for &(x_idx, y_idx) in frame_tiles.iter() {
-                charge_region_clipping_work(&mut region_clipping_work, clipping_region.rectangles.len().max(1))?;
                 let left = x_idx.saturating_mul(TILE_DIM);
                 let top = y_idx.saturating_mul(TILE_DIM);
                 let right = left.saturating_add(TILE_DIM).min(surface_width);
                 let bottom = top.saturating_add(TILE_DIM).min(surface_height);
                 if left >= right || top >= bottom {
+                    charge_region_clipping_work(&mut region_clipping_work, 1)?;
                     continue;
                 }
 
-                let update_rectangles = clipping_region
-                    .intersect_rectangle(&InclusiveRectangle {
-                        left,
-                        top,
-                        right: right - 1,
-                        bottom: bottom - 1,
-                    })
+                let tile_rectangle = InclusiveRectangle {
+                    left,
+                    top,
+                    right: right - 1,
+                    bottom: bottom - 1,
+                };
+                let run = clipping_runs.run(&tile_rectangle);
+                charge_region_clipping_work(&mut region_clipping_work, run.len().max(1))?;
+                let update_rectangles = Region::intersect_rectangles(&clipping_region.rectangles[run], &tile_rectangle)
                     .rectangles
                     .into_iter()
                     .map(|rectangle| ExclusiveRectangle {
@@ -1500,7 +1565,7 @@ impl ProgressiveDecoder {
                 let mut tile = if let Some(tile) = region_tiles.remove(&(x_idx, y_idx)) {
                     tile
                 } else {
-                    let Some(tile_state) = context.surface.get(x_idx, y_idx) else {
+                    let Some(tile_state) = surface.get(x_idx, y_idx) else {
                         continue;
                     };
                     let mut pixels = vec![0u8; usize::from(TILE_DIM) * usize::from(TILE_DIM) * TILE_BYTES_PER_PIXEL];
@@ -1524,32 +1589,28 @@ impl ProgressiveDecoder {
         Ok(decoded_tiles)
     }
 
-    /// Delete a codec context, freeing its progressive tile state.
+    /// Handle RDPGFX_DELETE_ENCODING_CONTEXT for a codec context.
     ///
-    /// Called when the server sends RDPGFX_DELETE_ENCODING_CONTEXT, which
-    /// identifies both the surface and codec context.
-    pub fn delete_context(&mut self, surface_id: u16, codec_context_id: u32) {
-        self.contexts.remove(&(surface_id, codec_context_id));
-        self.frame_tiles.remove(&(surface_id, codec_context_id));
-    }
+    /// A progressive tile context belongs to a surface tile and can be shared by
+    /// several codec contexts ([MS-RDPEGFX] 3.3.1.2). Windows deletes the previous
+    /// context after it has opened the next one, which keeps refining the same
+    /// tiles, so tile state stays with the surface.
+    pub fn delete_context(&mut self, _surface_id: u16, _codec_context_id: u32) {}
 
-    /// Delete every codec context associated with a surface.
+    /// Delete the progressive state of a surface.
     ///
     /// Call this when discarding a surface so a subsequent surface with the
     /// same ID cannot inherit stale Progressive tile state.
     pub fn delete_surface(&mut self, surface_id: u16) {
-        self.contexts
-            .retain(|(context_surface_id, _), _| *context_surface_id != surface_id);
+        self.surfaces.remove(&surface_id);
         self.references
             .retain(|(reference_surface_id, _, _), _| *reference_surface_id != surface_id);
-        self.frame_tiles
-            .retain(|(context_surface_id, _), _| *context_surface_id != surface_id);
-        self.surface_context_flags.remove(&surface_id);
+        self.frame_tiles.remove(&surface_id);
     }
 
-    /// Reset codec-context state while retaining surface sub-band references.
+    /// Reset tile state while retaining surface sub-band references.
     pub fn reset(&mut self) {
-        self.contexts.clear();
+        self.surfaces.clear();
         self.frame_tiles.clear();
         self.frame_active = false;
     }
@@ -2022,8 +2083,8 @@ mod tests {
             hh1: 0,
         };
 
-        // Zero run 0 (10), positive sign (0), magnitude 1 (1), then the
-        // required trailing zero byte.
+        // Zero run 0 (10), positive sign (0), magnitude 1 (1), then a
+        // trailing zero byte.
         let srl_data = vec![0b1001_0000, 0x00];
         let raw_data = vec![];
 
@@ -2075,13 +2136,13 @@ mod tests {
     }
 
     #[test]
-    fn upgrade_pass_rejects_truncated_srl() {
+    fn upgrade_pass_rejects_an_srl_width_over_15_bits() {
         let mut coefficients = [0i16; COEFFICIENTS_PER_COMPONENT];
         let mut sign = [SIGN_POSITIVE; COEFFICIENTS_PER_COMPONENT];
         sign[0] = SIGN_ZERO;
 
         let mut prev_prog_quant = ComponentCodecQuant::LOSSLESS;
-        prev_prog_quant.hl1 = 4;
+        prev_prog_quant.hl1 = 16;
 
         assert_eq!(
             decode_upgrade_pass(
@@ -2093,16 +2154,21 @@ mod tests {
                 &mut coefficients,
                 &mut sign,
             ),
-            Err(SrlError::Truncated)
+            Err(SrlError::InvalidBitCount(16))
         );
     }
 
     #[test]
     fn tile_upgrade_keeps_all_components_on_srl_error() {
+        // Y decodes and changes a coefficient; Cb's SRL width is invalid, so
+        // the tile must keep none of Y's change either.
         let mut tile = TileState::new();
-        let mut prev_prog_quant = ComponentCodecQuant::LOSSLESS;
-        prev_prog_quant.hl1 = 4;
-        tile.prog_quant = [prev_prog_quant; 3];
+        let mut y_quant = ComponentCodecQuant::LOSSLESS;
+        y_quant.hl1 = 4;
+        let mut cb_quant = ComponentCodecQuant::LOSSLESS;
+        cb_quant.hl1 = 16;
+        let prog_quant = [y_quant, cb_quant, y_quant];
+        tile.prog_quant = prog_quant;
         tile.pass = 1;
         tile.quality = 50;
         tile.sign[0][0] = SIGN_ZERO;
@@ -2118,12 +2184,12 @@ mod tests {
                 [ComponentCodecQuant::LOSSLESS; 3],
                 75,
             ),
-            Err(SrlError::Truncated)
+            Err(SrlError::InvalidBitCount(16))
         );
 
         assert_eq!(tile.coefficients, coefficients);
         assert_eq!(tile.sign, sign);
-        assert_eq!(tile.prog_quant, [prev_prog_quant; 3]);
+        assert_eq!(tile.prog_quant, prog_quant);
         assert_eq!(tile.pass, 1);
         assert_eq!(tile.quality, 50);
     }
@@ -2185,7 +2251,7 @@ mod tests {
     #[test]
     fn decoder_new_is_empty() {
         let decoder = ProgressiveDecoder::new();
-        assert!(decoder.contexts.is_empty());
+        assert!(decoder.surfaces.is_empty());
     }
 
     #[test]
@@ -2196,12 +2262,12 @@ mod tests {
     }
 
     #[test]
-    fn decoder_reset_clears_contexts_but_preserves_sub_band_references() {
+    fn decoder_reset_clears_tile_state_but_preserves_sub_band_references() {
         let mut decoder = ProgressiveDecoder::new();
 
         let result = decoder.decode_bitmap(1, 1, 64, 64, &simple_tile_stream(0, [64, -16, 24], true));
         assert!(result.is_ok());
-        assert_eq!(decoder.contexts.len(), 1);
+        assert_eq!(decoder.surfaces.len(), 1);
         assert_eq!(decoder.references.len(), 1);
         let reference = *decoder
             .references
@@ -2209,7 +2275,7 @@ mod tests {
             .expect("original tile reference should be retained");
 
         decoder.reset();
-        assert!(decoder.contexts.is_empty());
+        assert!(decoder.surfaces.is_empty());
         assert_eq!(decoder.references.get(&(1, 0, 0)), Some(&reference));
 
         assert!(
@@ -2227,80 +2293,73 @@ mod tests {
     }
 
     #[test]
-    fn decoder_contexts_are_scoped_by_surface() {
+    fn decoder_tile_state_is_scoped_by_surface() {
         let mut decoder = ProgressiveDecoder::new();
 
         let stream = minimal_progressive_stream(true);
         assert!(decoder.decode_bitmap(1, 0, 640, 480, &stream).is_ok());
+        assert!(decoder.decode_bitmap(1, 1, 640, 480, &stream).is_ok());
         assert!(decoder.decode_bitmap(2, 0, 800, 600, &stream).is_ok());
-        assert_eq!(decoder.contexts.len(), 2);
+        assert_eq!(decoder.surfaces.len(), 2);
 
         decoder.delete_context(1, 0);
-        assert_eq!(decoder.contexts.len(), 1);
-        assert!(decoder.contexts.contains_key(&(2, 0)));
-
-        assert!(decoder.decode_bitmap(1, 0, 640, 480, &stream).is_ok());
-        assert!(decoder.decode_bitmap(1, 1, 640, 480, &stream).is_ok());
-        assert_eq!(decoder.contexts.len(), 3);
+        assert_eq!(decoder.surfaces.len(), 2);
 
         decoder.delete_surface(1);
-        assert_eq!(decoder.contexts.len(), 1);
-        assert!(decoder.contexts.contains_key(&(2, 0)));
+        assert_eq!(decoder.surfaces.len(), 1);
+        assert!(decoder.surfaces.contains_key(&2));
     }
 
     #[test]
-    fn decoder_context_fallback_is_scoped_by_surface() {
+    fn decoder_does_not_require_a_context_block() {
+        // MS-RDPEGFX 2.2.4.2.1.4 makes RFX_PROGRESSIVE_CONTEXT optional.
         let mut decoder = ProgressiveDecoder::new();
-        let stream_with_context = minimal_progressive_stream(true);
-        let stream_without_context = minimal_progressive_stream(false);
 
-        assert!(decoder.decode_bitmap(1, 0, 640, 480, &stream_with_context).is_ok());
-        assert!(matches!(
-            decoder.decode_bitmap(2, 0, 640, 480, &stream_without_context),
-            Err(ProgressiveDecodeError::MissingBlock("CONTEXT"))
-        ));
-
-        assert!(decoder.decode_bitmap(2, 0, 640, 480, &stream_with_context).is_ok());
-        assert!(decoder.decode_bitmap(2, 0, 640, 480, &stream_without_context).is_ok());
+        assert!(
+            decoder
+                .decode_bitmap(1, 0, 640, 480, &minimal_progressive_stream(false))
+                .is_ok()
+        );
     }
 
     fn rect(x: u16, y: u16, width: u16, height: u16) -> ironrdp_pdu::codecs::rfx::RfxRectangle {
         ironrdp_pdu::codecs::rfx::RfxRectangle { x, y, width, height }
     }
 
-    #[test]
-    fn decoder_bounds_region_clipping_work() {
-        use ironrdp_pdu::codecs::rfx::RfxRectangle;
+    /// A progressive stream with one REGION of the given rectangles and no tiles.
+    fn stream_with_rects(rects: Vec<ironrdp_pdu::codecs::rfx::RfxRectangle>) -> Vec<u8> {
         use ironrdp_pdu::codecs::rfx::progressive::{
             ProgressiveBlock, ProgressiveContextPdu, ProgressiveFrameBeginPdu, ProgressiveFrameEndPdu,
             ProgressiveRegion, ProgressiveSyncPdu, encode_progressive_stream,
         };
 
-        fn stream_with_rects(rects: Vec<RfxRectangle>) -> Vec<u8> {
-            encode_progressive_stream(&[
-                ProgressiveBlock::Sync(ProgressiveSyncPdu),
-                ProgressiveBlock::Context(ProgressiveContextPdu {
-                    context_id: 0,
-                    tile_size: 0x0040,
-                    flags: 0,
-                }),
-                ProgressiveBlock::FrameBegin(ProgressiveFrameBeginPdu {
-                    frame_index: 0,
-                    region_count: 1,
-                }),
-                ProgressiveBlock::Region(ProgressiveRegion {
-                    tile_size: 0x40,
-                    rects,
-                    quant_vals: vec![],
-                    quant_prog_vals: vec![],
-                    flags: 0,
-                    tiles: vec![],
-                }),
-                ProgressiveBlock::FrameEnd(ProgressiveFrameEndPdu),
-            ])
-            .unwrap()
-        }
+        encode_progressive_stream(&[
+            ProgressiveBlock::Sync(ProgressiveSyncPdu),
+            ProgressiveBlock::Context(ProgressiveContextPdu {
+                context_id: 0,
+                tile_size: 0x0040,
+                flags: 0,
+            }),
+            ProgressiveBlock::FrameBegin(ProgressiveFrameBeginPdu {
+                frame_index: 0,
+                region_count: 1,
+            }),
+            ProgressiveBlock::Region(ProgressiveRegion {
+                tile_size: 0x40,
+                rects,
+                quant_vals: vec![],
+                quant_prog_vals: vec![],
+                flags: 0,
+                tiles: vec![],
+            }),
+            ProgressiveBlock::FrameEnd(ProgressiveFrameEndPdu),
+        ])
+        .unwrap()
+    }
 
+    // oracle: mutant region building or tile clipping not charged to the budget, or the budget charged per rectangle
+    #[test]
+    fn decoder_bounds_region_clipping_work() {
         // Each disjoint rectangle grows the normalized Region by one entry.
         // 1,500 such inserts exceed the aggregate scan budget long before the
         // wire-format u16 rectangle count could drive quadratic work unchecked.
@@ -2324,16 +2383,38 @@ mod tests {
 
         // Intersecting a moderately fragmented region with an attacker-sized
         // accumulated tile set is charged to the same per-payload budget.
-        let rects = (0..100u16).map(|x| rect(x.saturating_mul(3), 0, 2, 2)).collect();
+        // The rectangles span every row, so each tile is intersected with all of them.
+        let rects = (0..100u16).map(|x| rect(x.saturating_mul(3), 0, 2, 8192)).collect();
         let frame_tiles = (0..11_000u16).map(|index| (index % 128, index / 128)).collect();
         let mut decoder = ProgressiveDecoder::new();
         decoder.begin_frame();
-        decoder.frame_tiles.insert((1, 1), frame_tiles);
+        decoder.frame_tiles.insert(1, frame_tiles);
         let error = match decoder.decode_bitmap(1, 1, 8192, 8192, &stream_with_rects(rects)) {
             Err(error) => error,
             Ok(_) => panic!("tile intersections must share the clipping work budget"),
         };
         assert!(error.to_string().contains("clipping work limit exceeded"));
+    }
+
+    // oracle: regression #2547
+    #[test]
+    fn decoder_clips_frame_tiles_against_the_rectangles_of_their_rows() {
+        // A REGION spread over a 4400x2600 surface, as Windows sends it while a video plays:
+        // 18 disjoint rectangles in each of the 41 tile rows.
+        let rects = (0..41u16)
+            .flat_map(|row| (0..18u16).map(move |column| rect(column * 240, row * 64, 16, 16)))
+            .collect();
+        // Tiles received from earlier payloads of the same frame.
+        let frame_tiles = (0..1542u16).map(|index| (index % 69, index / 69)).collect();
+        let mut decoder = ProgressiveDecoder::new();
+        decoder.begin_frame();
+        decoder.frame_tiles.insert(1, frame_tiles);
+
+        let result = decoder.decode_bitmap(1, 1, 4400, 2600, &stream_with_rects(rects));
+
+        if let Err(error) = result {
+            panic!("a REGION spread over the surface must be clipped within the work budget: {error}");
+        }
     }
 
     #[test]
@@ -2455,7 +2536,7 @@ mod tests {
             hh1: 0,
         };
 
-        dequantize_component_ccq(&mut coefficients, &quant, false);
+        dequantize_component_ccq(&mut coefficients, &quant, false, 0);
 
         // HL1: scale 2^(8 - 6) = 4 -> 10 * 4 = 40
         assert_eq!(coefficients[0], 40);
@@ -2518,7 +2599,7 @@ mod tests {
             coefficients[0] = input;
 
             quantize_component_ccq(&mut coefficients, &quant, false);
-            dequantize_component_ccq(&mut coefficients, &quant, false);
+            dequantize_component_ccq(&mut coefficients, &quant, false, 0);
 
             assert_eq!(coefficients[0], input, "factor {factor}");
         }
@@ -2542,7 +2623,7 @@ mod tests {
         coefficients[0] = 7;
         coefficients[1] = -7;
 
-        dequantize_component_ccq(&mut coefficients, &quant, false);
+        dequantize_component_ccq(&mut coefficients, &quant, false, 0);
 
         assert_eq!(coefficients[0], 4);
         assert_eq!(coefficients[1], -3);
@@ -2689,8 +2770,15 @@ mod tests {
 
     #[test]
     fn ycbcr_to_rgb_handles_full_i16_range() {
+        // oracle: spec MS-RDPRFX §3.1.8.2.5 (Figure 15, on samples in 12.4 fixed point).
+        //
         // These products overflow i32: `cr * 91881` for |cr| > 23372,
         // `cb * 116130` for |cb| > 18492, and the `cb`/`cr` sum.
+        // A sample is 16 times its level, so green is Y / 16 + 128 - (0.343730 * Cb + 0.714401 * Cr) / 16, which is
+        // inside the range when all three samples are equal: -1920 + 2167.1, 2175.9 - 2167.0, -1122 + 1322.7 and
+        // 1378 - 1322.7.
+        // Red and blue clamp to 0 or 255 in the last four rows, and no green is closer than 0.1 of a level to a
+        // rounding tie, so rounding to the nearest level gives these values whichever way a tie breaks.
         let cases: [(i16, i16, i16, [u8; 3]); 10] = [
             (0, 0, 0, [128, 128, 128]),
             (0, 0, i16::MAX, [255, 0, 128]),
@@ -2698,10 +2786,10 @@ mod tests {
             (0, i16::MAX, i16::MAX, [255, 0, 255]),
             (0, 0, i16::MIN, [0, 255, 128]),
             (0, i16::MIN, 0, [128, 255, 0]),
-            (i16::MIN, i16::MIN, i16::MIN, [0, 255, 0]),
-            (i16::MAX, i16::MAX, i16::MAX, [255, 0, 255]),
-            (-20000, -20000, -20000, [0, 255, 0]),
-            (20000, 20000, 20000, [255, 0, 255]),
+            (i16::MIN, i16::MIN, i16::MIN, [0, 247, 0]),
+            (i16::MAX, i16::MAX, i16::MAX, [255, 9, 255]),
+            (-20000, -20000, -20000, [0, 201, 0]),
+            (20000, 20000, 20000, [255, 55, 255]),
         ];
         for (y, cb, cr, expected) in cases {
             assert_eq!(ycbcr_to_rgb(y, cb, cr), expected, "y={y} cb={cb} cr={cr}");
@@ -2750,9 +2838,9 @@ mod tests {
             quantize_component_ccq(&mut y, &base_quant, false);
             quantize_component_ccq(&mut cb, &base_quant, false);
             quantize_component_ccq(&mut cr, &base_quant, false);
-            dequantize_component_ccq(&mut y, &base_quant, false);
-            dequantize_component_ccq(&mut cb, &base_quant, false);
-            dequantize_component_ccq(&mut cr, &base_quant, false);
+            dequantize_component_ccq(&mut y, &base_quant, false, 0);
+            dequantize_component_ccq(&mut cb, &base_quant, false, 0);
+            dequantize_component_ccq(&mut cr, &base_quant, false, 0);
 
             let mut tile = TileState::new();
             tile.coefficients = [y, cb, cr];
@@ -3227,7 +3315,7 @@ mod tests {
 
         // Quantize then dequantize
         quantize_component_ccq(&mut coefficients, &quant, false);
-        dequantize_component_ccq(&mut coefficients, &quant, false);
+        dequantize_component_ccq(&mut coefficients, &quant, false, 0);
 
         // Quantization is lossy, but the round-trip should be in the right ballpark.
         // Error bound per coefficient: at most 2^(quant_val-1) per quantization step
@@ -3435,9 +3523,9 @@ mod tests {
             .expect("original tile should produce an update")
             .pixels;
         let reference = decoder
-            .contexts
-            .get(&(1, 7))
-            .and_then(|context| context.surface.get(0, 0))
+            .surfaces
+            .get(&1)
+            .and_then(|surface| surface.get(0, 0))
             .expect("original tile state should be retained")
             .coefficients;
 
@@ -3445,9 +3533,9 @@ mod tests {
             .decode_bitmap(2, 8, 64, 64, &simple_tile_stream(0, other_surface_components, true))
             .expect("other surface tile should decode");
         let other_reference = decoder
-            .contexts
-            .get(&(2, 8))
-            .and_then(|context| context.surface.get(0, 0))
+            .surfaces
+            .get(&2)
+            .and_then(|surface| surface.get(0, 0))
             .expect("other surface tile state should be retained")
             .coefficients;
 
@@ -3468,9 +3556,9 @@ mod tests {
         assert_ne!(first_pixels, difference_pixels);
 
         let updated_tile = decoder
-            .contexts
-            .get(&(1, 7))
-            .and_then(|context| context.surface.get(0, 0))
+            .surfaces
+            .get(&1)
+            .and_then(|surface| surface.get(0, 0))
             .expect("difference tile state should be retained");
         assert!(updated_tile.is_difference);
         for ((updated_component, reference_component), delta_component) in updated_tile
@@ -3490,9 +3578,9 @@ mod tests {
 
         assert_eq!(
             decoder
-                .contexts
-                .get(&(2, 8))
-                .and_then(|context| context.surface.get(0, 0))
+                .surfaces
+                .get(&2)
+                .and_then(|surface| surface.get(0, 0))
                 .expect("other surface tile state should remain retained")
                 .coefficients,
             other_reference
@@ -3556,9 +3644,9 @@ mod tests {
         );
         assert!(
             decoder
-                .contexts
-                .get(&(1, 7))
-                .and_then(|context| context.surface.get(0, 0))
+                .surfaces
+                .get(&1)
+                .and_then(|surface| surface.get(0, 0))
                 .expect("difference tile state should be retained")
                 .is_difference
         );
@@ -3599,9 +3687,9 @@ mod tests {
         );
         assert!(
             !decoder
-                .contexts
-                .get(&(1, 7))
-                .and_then(|context| context.surface.get(0, 0))
+                .surfaces
+                .get(&1)
+                .and_then(|surface| surface.get(0, 0))
                 .expect("replacement tile state should be retained")
                 .is_difference
         );
@@ -3727,6 +3815,95 @@ mod tests {
     }
 
     #[test]
+    fn upgrade_under_a_new_codec_context_refines_the_surface_tile() {
+        let base_quant = ComponentCodecQuant {
+            ll3: 6,
+            hl3: 6,
+            lh3: 6,
+            hh3: 6,
+            hl2: 6,
+            lh2: 6,
+            hh2: 6,
+            hl1: 6,
+            lh1: 6,
+            hh1: 6,
+        };
+        let mut progressive_quant = ComponentCodecQuant::LOSSLESS;
+        progressive_quant.ll3 = 1;
+
+        let mut coefficients = [0; COEFFICIENTS_PER_COMPONENT];
+        coefficients[4032] = 25;
+        let first_data = {
+            let mut encoded = vec![0; 16 * 1024];
+            let len = crate::rlgr::encode(EntropyAlgorithm::Rlgr1, &coefficients, &mut encoded)
+                .expect("first-pass RLGR encoding should succeed");
+            encoded.truncate(len);
+            encoded
+        };
+        let raw_data = [0xFF; 8];
+        let refine = |upgrade_codec_context_id: u32| {
+            let mut decoder = ProgressiveDecoder::new();
+            decoder
+                .decode_bitmap(
+                    1,
+                    7,
+                    64,
+                    64,
+                    &first_tile_stream(0, &first_data, base_quant, progressive_quant, true),
+                )
+                .expect("first-pass tile should decode");
+            let first_reference = *decoder
+                .references
+                .get(&(1, 0, 0))
+                .expect("first-pass tile should retain a reference");
+
+            // Windows opens a new codec context and deletes the old one while the
+            // tile is still being refined.
+            if upgrade_codec_context_id != 7 {
+                decoder.delete_context(1, 7);
+            }
+            let tiles = decoder
+                .decode_bitmap(
+                    1,
+                    upgrade_codec_context_id,
+                    64,
+                    64,
+                    &upgrade_tile_stream(
+                        &raw_data,
+                        base_quant,
+                        progressive_quant,
+                        ComponentCodecQuant::LOSSLESS,
+                        false,
+                    ),
+                )
+                .expect("upgrade tile should decode");
+            let tile_state = decoder
+                .surfaces
+                .get(&1)
+                .and_then(|surface| surface.get(0, 0))
+                .expect("upgraded tile state should be retained");
+            (
+                first_reference,
+                tiles.into_iter().map(|tile| tile.pixels).collect::<Vec<_>>(),
+                tile_state.coefficients,
+                tile_state.pass,
+            )
+        };
+
+        let (first_reference, pixels, coefficients, pass) = refine(8);
+        assert_eq!(pixels.len(), 1, "the upgrade must repaint the tile");
+        assert_eq!(
+            pass, 2,
+            "the upgrade must refine the tile decoded under the previous codec context"
+        );
+        assert_ne!(coefficients[0][4032], first_reference[0][4032]);
+
+        let (_, same_context_pixels, same_context_coefficients, _) = refine(7);
+        assert_eq!(coefficients, same_context_coefficients);
+        assert_eq!(pixels, same_context_pixels);
+    }
+
+    #[test]
     fn difference_tile_reference_survives_codec_context_deletion() {
         let original_components = [64, -16, 24];
         let difference_components = [7, -3, 5];
@@ -3754,9 +3931,9 @@ mod tests {
             .expect("difference tile should decode with the surface reference");
         let expected_delta = decode_full_quality_components(difference_components);
         let updated = decoder
-            .contexts
-            .get(&(1, 8))
-            .and_then(|context| context.surface.get(0, 0))
+            .surfaces
+            .get(&1)
+            .and_then(|surface| surface.get(0, 0))
             .expect("difference tile state should be retained")
             .coefficients;
 

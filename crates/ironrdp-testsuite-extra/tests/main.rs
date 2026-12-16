@@ -3,13 +3,28 @@
 
 mod agent;
 mod async_framed;
+mod audio_endpoints;
 mod capture_helpers;
 mod client;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", windows))]
+mod clipboard_completion;
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
 mod cliprdr_native;
+#[cfg(windows)]
+mod credssp_backend;
 mod dvc_pipe_proxy;
+mod dynamic_channel;
 mod e2e;
 mod gateway_detect;
+mod outbound_queue;
+mod playback_device;
+mod rdpdr_completion;
+#[cfg(windows)]
+mod rdpei_native;
 mod rdpeudp_tokio;
+mod rdptwain_native;
+mod rdsext_native;
+mod static_channel;
 mod vmconnect;
 mod volume;
+mod web_replay;

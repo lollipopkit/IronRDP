@@ -51,6 +51,50 @@ pub fn bulk_decompress_xcrush(data: &[u8]) {
     let _ = bulk.decompress(data, flags::PACKET_COMPRESSED | 0x03);
 }
 
+/// RDP 8.0 decompressor used by the dynamic virtual channels, checked against the
+/// graphics pipeline's ZGFX decoder on the same input. `ironrdp-bulk` also accepts
+/// RDP 8.0 Lite segments, so it may decode inputs the graphics decoder rejects. The other
+/// way around, it only rejects match-length prefixes that MS-RDPEGFX reserves. The RDP 8.0
+/// Lite profile, used by DVCs, must decode whatever it accepts exactly like the RDP 8.0 one.
+///
+/// # Panics
+///
+/// Panics (reporting the bug to libFuzzer) when the graphics decoder accepts an input that
+/// `ironrdp-bulk` rejects or decodes to different bytes, or when the Lite profile accepts an
+/// input that the RDP 8.0 profile rejects or decodes to different bytes.
+#[expect(clippy::panic, reason = "panic is the libFuzzer bug-reporting mechanism")]
+pub fn bulk_decompress_rdp8(data: &[u8]) {
+    use ironrdp_bulk::rdp8::{Rdp8Decompressor, Rdp8Error};
+    use ironrdp_graphics::zgfx::Decompressor;
+
+    let mut reference = Vec::new();
+    let reference_result = Decompressor::new().decompress(data, &mut reference);
+
+    let mut output = Vec::new();
+    let result = Rdp8Decompressor::new().decompress(data, &mut output);
+
+    // The RDP 8.0 Lite profile only narrows the limits of the RDP 8.0 one, and both start
+    // from a zeroed history, so whatever Lite accepts must decode identically there.
+    let mut lite_output = Vec::new();
+    if Rdp8Decompressor::new_lite().decompress(data, &mut lite_output).is_ok() {
+        match &result {
+            Ok(_) if lite_output == output => {}
+            Ok(_) => panic!("RDP 8.0 Lite and RDP 8.0 profiles disagree on the output"),
+            Err(e) => panic!("RDP 8.0 profile rejected input the Lite profile accepts: {e}"),
+        }
+    }
+
+    if reference_result.is_ok() {
+        match result {
+            Ok(_) if output == reference => {}
+            Ok(_) => panic!("RDP 8.0 decompressors disagree on the output"),
+            // The graphics decoder also accepts match-length prefixes that MS-RDPEGFX reserves.
+            Err(Rdp8Error::MatchLengthTooLarge) => {}
+            Err(e) => panic!("ironrdp-bulk rejected input the graphics decoder accepts: {e}"),
+        }
+    }
+}
+
 /// Round-trip oracle: compress uncompressed input then decompress the result,
 /// assert byte-equality with the original. `BulkCompressor` holds both halves;
 /// a fresh compressor and decompressor are constructed per call to avoid
@@ -109,7 +153,8 @@ pub fn pdu_decode(data: &[u8]) {
     use ironrdp_pdu::mcs::{ConnectInitial, ConnectResponse, McsMessage};
     use ironrdp_pdu::nego::{ConnectionConfirm, ConnectionRequest};
     use ironrdp_pdu::rdp::{
-        ClientInfoPdu, capability_sets, headers, multitransport, server_error_info, server_license, vc,
+        ClientInfoPdu, capability_sets, headers, multitransport, rdstls, server_error_info, server_license,
+        server_notifications, server_redirection, vc,
     };
     use ironrdp_pdu::x224::X224;
     use ironrdp_pdu::{bitmap, codecs, fast_path, gcc, input, pcb, surface_commands};
@@ -124,6 +169,15 @@ pub fn pdu_decode(data: &[u8]) {
     let _ = decode::<headers::ShareControlHeader>(data);
     let _ = decode::<pcb::PreconnectionBlob>(data);
     let _ = decode::<server_error_info::ServerSetErrorInfoPdu>(data);
+    let _ = decode::<server_notifications::SetKeyboardIndicatorsPdu>(data);
+    let _ = decode::<server_notifications::SetKeyboardImeStatusPdu>(data);
+    let _ = decode::<server_notifications::PlaySoundPdu>(data);
+    let _ = decode::<server_notifications::StatusInfoPdu>(data);
+    let _ = decode::<server_redirection::ServerRedirectionPdu>(data);
+    let _ = decode::<server_redirection::StandardSecurityServerRedirection>(data);
+    let _ = decode::<rdstls::RdstlsCapabilities>(data);
+    let _ = decode::<rdstls::RdstlsPasswordAuthenticationRequest>(data);
+    let _ = decode::<rdstls::RdstlsAuthenticationResponse>(data);
 
     let _ = decode::<gcc::ClientGccBlocks>(data);
     let _ = decode::<gcc::ServerGccBlocks>(data);
@@ -131,7 +185,26 @@ pub fn pdu_decode(data: &[u8]) {
     let _ = decode::<gcc::ConferenceCreateRequest>(data);
     let _ = decode::<gcc::ConferenceCreateResponse>(data);
 
-    let _ = decode::<server_license::LicensePdu>(data);
+    // The client answers a license request with either reply, both encrypting with the public key from the server's
+    // certificate.
+    if let Ok(server_license::LicensePdu::ServerLicenseRequest(license_request)) =
+        decode::<server_license::LicensePdu>(data)
+    {
+        let _ = server_license::ClientNewLicenseRequest::from_server_license_request(
+            &license_request,
+            &[0; 32],
+            &[0; 48],
+            "user",
+            "machine",
+        );
+        let _ = server_license::ClientLicenseInfo::from_server_license_request(
+            &license_request,
+            &[0; 32],
+            &[0; 48],
+            [0; 4],
+            Vec::new(),
+        );
+    }
 
     // Post-licensing multitransport bootstrapping: the connector try-decodes
     // arbitrary server bytes as a request to distinguish it from Demand Active.
@@ -174,12 +247,72 @@ pub fn pdu_decode(data: &[u8]) {
     let _ = decode::<ironrdp_cliprdr::pdu::FileContentsResponse<'_>>(data);
 
     let _ = decode::<ironrdp_rdpdr::pdu::RdpdrPdu>(data);
+    let _ = decode::<ironrdp_rdpdr::pdu::epc::PrinterCacheData>(data);
+    let _ = decode::<ironrdp_rdpdr::pdu::epc::PrinterUsingXps>(data);
 
     let _ = decode::<ironrdp_displaycontrol::pdu::DisplayControlPdu>(data);
     let _ = decode::<ironrdp_rdpel::pdu::LocationPdu>(data);
+    let _ = decode::<ironrdp_rdpet::pdu::TelemetryPdu>(data);
+    let _ = decode::<ironrdp_rdpemsc::pdu::MouseCursorPdu>(data);
+    let _ = decode::<ironrdp_gfxredir::pdu::GfxRedirPdu>(data);
+    let _ = decode::<ironrdp_rdpetxt::pdu::ServerPdu>(data);
+    let _ = decode::<ironrdp_rdpetxt::pdu::ClientPdu>(data);
+    let _ = decode::<ironrdp_rdpadrv::pdu::AudioLevelPdu>(data);
+    let _ = decode::<ironrdp_rdpadrv::pdu::DriveLetterPdu>(data);
+    let _ = decode::<ironrdp_rdpeci::pdu::CoreInputPdu>(data);
+    let _ = decode::<ironrdp_rdpepnp::pdu::info::PnpInfoPdu>(data);
+    let _ = decode::<ironrdp_rdpepnp::pdu::io::ServerIoPdu>(data);
+    let _ = decode::<ironrdp_rdpepnp::pdu::io::CapabilitiesReply>(data);
+    let _ = decode::<ironrdp_rdpepnp::pdu::io::CreateFileReply>(data);
+    let _ = decode::<ironrdp_rdpepnp::pdu::io::ReadReply>(data);
+    let _ = decode::<ironrdp_rdpepnp::pdu::io::WriteReply>(data);
+    let _ = decode::<ironrdp_rdpepnp::pdu::io::IoControlReply>(data);
+    let _ = decode::<ironrdp_rdpepnp::pdu::io::CustomEvent>(data);
+    let _ = decode::<ironrdp_w365::vdcswitch::pdu::VdcSwitchPdu>(data);
+    let _ = decode::<ironrdp_w365::battery::BatteryPdu>(data);
+    let _ = decode::<ironrdp_w365::power_request::PowerRequestPdu>(data);
+    let _ = decode::<ironrdp_w365::screen_capture::ScreenCapturePdu>(data);
+    let _ = decode::<ironrdp_rdpaudio::enumerator::ServerDeviceEnumeratorPdu>(data);
+    let _ = decode::<ironrdp_rdpaudio::enumerator::ClientDeviceEnumeratorPdu>(data);
+    let _ = decode::<ironrdp_rdpaudio::input::SetCaptureDevicePdu>(data);
+    let _ = decode::<ironrdp_rdpaudio::output::SetPlaybackDevicePdu>(data);
+    let _ = decode::<ironrdp_rdptwain::pdu::TwainChannelPdu>(data);
+    let _ = decode::<ironrdp_rdptwain::twain::TwainRequest>(data);
+    let _ = decode::<ironrdp_rdptwain::twain::TwainResponse>(data);
+    let _ = decode::<ironrdp_rdsext::monitor_config::pdu::MonitorConfigPdu>(data);
+    let _ = decode::<ironrdp_rdsext::named_pipe::pdu::NamedPipePdu>(data);
+    let _ = decode::<ironrdp_rdsext::notify::NotifyPdu>(data);
+    let _ = decode::<ironrdp_rdsext::remoteapp_aux::RemoteAppAuxPdu>(data);
+    let _ = decode::<ironrdp_rdsext::shell_execute::ShellExecutePdu>(data);
+    let _ = decode::<ironrdp_rail::dvc::CapsAdvertisePdu>(data);
+    let _ = decode::<ironrdp_rail::dvc::CapsConfirmPdu>(data);
+    let _ = decode::<ironrdp_rail::dvc::V2CapsAdvertisePdu>(data);
+    let _ = decode::<ironrdp_rail::dvc::V2CapsConfirmPdu>(data);
+    let _ = decode::<ironrdp_rdpexps::pdu::ticket::TicketRequest>(data);
+    let _ = decode::<ironrdp_rdpexps::pdu::driver::DriverRequest>(data);
+    let _ = decode::<ironrdp_rdpexps::pdu::driver::CallbackResponse>(data);
+    let _ = decode::<ironrdp_rdpexps::pdu::InterfaceRelease>(data);
+    if let Some((&function_id, data)) = data.split_first() {
+        let function_id = 0x100 + u32::from(function_id & 0x0F);
+        let _ = ironrdp_rdpexps::pdu::ticket::TicketResponse::decode_reply(
+            function_id,
+            &mut ironrdp_core::ReadCursor::new(data),
+        );
+        let _ = ironrdp_rdpexps::pdu::driver::DriverResponse::decode_reply(
+            function_id,
+            &mut ironrdp_core::ReadCursor::new(data),
+        );
+    }
+    let _ = decode::<ironrdp_rdpear::AuthRedirectionPdu>(data);
+    let _ = decode::<ironrdp_rdpear::RemoteGuardInnerPacket<'_>>(data);
+    let _ = decode::<ironrdp_rdpear::ndr::KerberosRequest>(data);
+    let _ = decode::<ironrdp_rdpear::ndr::KerberosResponse>(data);
+    let _ = decode::<ironrdp_rdpear::ndr::NtlmRequest>(data);
+    let _ = decode::<ironrdp_rdpear::ndr::NtlmResponse>(data);
 
     let _ = decode::<ironrdp_rdpsnd::pdu::ServerAudioOutputPdu<'_>>(data);
     let _ = decode::<ironrdp_rdpsnd::pdu::ClientAudioOutputPdu>(data);
+    let _ = decode::<ironrdp_rdpsnd::pdu::ServerAudioDatagram<'_>>(data);
 
     let _ = decode::<GfxPdu>(data);
     let _ = decode::<CacheToSurfacePdu>(data);
@@ -266,9 +399,11 @@ pub fn pdu_round_trip(data: &[u8]) {
     use ironrdp_pdu::nego::{ConnectionConfirm, ConnectionRequest};
     use ironrdp_pdu::rdp::capability_sets::CapabilitySet;
     use ironrdp_pdu::rdp::headers::ShareControlHeader;
-    use ironrdp_pdu::rdp::{self, ClientInfoPdu, multitransport, server_error_info, server_license, vc};
+    use ironrdp_pdu::rdp::{
+        self, ClientInfoPdu, multitransport, rdstls, server_error_info, server_license, server_redirection, vc,
+    };
     use ironrdp_pdu::x224::X224;
-    use ironrdp_pdu::{bitmap, codecs, fast_path, gcc, input, pcb, surface_commands};
+    use ironrdp_pdu::{bitmap, codecs, fast_path, gcc, input, pcb, surface_commands, window};
 
     // Connection-time PDUs
     pdu_round_trip_one!(data, X224<ConnectionRequest>);
@@ -279,6 +414,15 @@ pub fn pdu_round_trip(data: &[u8]) {
     pdu_round_trip_one!(data, ClientInfoPdu);
     pdu_round_trip_one!(data, pcb::PreconnectionBlob);
     pdu_round_trip_one!(data, server_error_info::ServerSetErrorInfoPdu);
+    pdu_round_trip_one!(data, rdp::server_notifications::SetKeyboardIndicatorsPdu);
+    pdu_round_trip_one!(data, rdp::server_notifications::SetKeyboardImeStatusPdu);
+    pdu_round_trip_one!(data, rdp::server_notifications::PlaySoundPdu);
+    pdu_round_trip_one!(data, rdp::server_notifications::StatusInfoPdu);
+    pdu_round_trip_one!(data, server_redirection::ServerRedirectionPdu);
+    pdu_round_trip_one!(data, server_redirection::StandardSecurityServerRedirection);
+    pdu_round_trip_one!(data, rdstls::RdstlsCapabilities);
+    pdu_round_trip_one!(data, rdstls::RdstlsPasswordAuthenticationRequest);
+    pdu_round_trip_one!(data, rdstls::RdstlsAuthenticationResponse);
 
     // Capability sharing
     pdu_round_trip_one!(data, CapabilitySet);
@@ -307,6 +451,7 @@ pub fn pdu_round_trip(data: &[u8]) {
 
     // Surface commands
     pdu_round_trip_one!(data, surface_commands::SurfaceCommand<'_>);
+    pdu_round_trip_one!(data, window::WindowingOrder);
     pdu_round_trip_one!(data, surface_commands::SurfaceBitsPdu<'_>);
     pdu_round_trip_one!(data, surface_commands::FrameMarkerPdu);
     pdu_round_trip_one!(data, surface_commands::ExtendedBitmapDataPdu<'_>);
@@ -336,16 +481,120 @@ pub fn pdu_round_trip(data: &[u8]) {
 
     // RDPDR
     pdu_round_trip_one!(data, ironrdp_rdpdr::pdu::RdpdrPdu);
+    pdu_round_trip_one!(data, ironrdp_rdpdr::pdu::epc::PrinterCacheData);
+    pdu_round_trip_one!(data, ironrdp_rdpdr::pdu::epc::PrinterUsingXps);
 
     // Display control
     pdu_round_trip_one!(data, ironrdp_displaycontrol::pdu::DisplayControlPdu);
 
+    // Core input
+    pdu_round_trip_one!(data, ironrdp_rdpeci::pdu::CoreInputPdu);
+
     // Location
     pdu_round_trip_one!(data, ironrdp_rdpel::pdu::LocationPdu);
+
+    // Telemetry
+    pdu_round_trip_one!(data, ironrdp_rdpet::pdu::TelemetryPdu);
+
+    // Mouse cursor
+    pdu_round_trip_one!(data, ironrdp_rdpemsc::pdu::MouseCursorPdu);
+
+    // RemoteApp graphics redirection
+    pdu_round_trip_one!(data, ironrdp_gfxredir::pdu::GfxRedirPdu);
+
+    // Text input
+    pdu_round_trip_one!(data, ironrdp_rdpetxt::pdu::ServerPdu);
+    pdu_round_trip_one!(data, ironrdp_rdpetxt::pdu::ClientPdu);
+
+    // Plug and Play device redirection
+    pdu_round_trip_one!(data, ironrdp_rdpepnp::pdu::info::PnpInfoPdu);
+    pdu_round_trip_one!(data, ironrdp_rdpepnp::pdu::io::ServerIoPdu);
+    pdu_round_trip_one!(data, ironrdp_rdpepnp::pdu::io::CapabilitiesReply);
+    pdu_round_trip_one!(data, ironrdp_rdpepnp::pdu::io::CreateFileReply);
+    pdu_round_trip_one!(data, ironrdp_rdpepnp::pdu::io::ReadReply);
+    pdu_round_trip_one!(data, ironrdp_rdpepnp::pdu::io::WriteReply);
+    pdu_round_trip_one!(data, ironrdp_rdpepnp::pdu::io::IoControlReply);
+    pdu_round_trip_one!(data, ironrdp_rdpepnp::pdu::io::CustomEvent);
+    pdu_round_trip_one!(data, ironrdp_rdpear::AuthRedirectionPdu);
+    pdu_round_trip_one!(data, ironrdp_rdpear::RemoteGuardInnerPacket<'_>);
+    rdpear_ndr_round_trip(data);
+
+    // Audio level and drive letter persistence
+    pdu_round_trip_one!(data, ironrdp_rdpadrv::pdu::AudioLevelPdu);
+    pdu_round_trip_one!(data, ironrdp_rdpadrv::pdu::DriveLetterPdu);
+
+    // Virtual desktop control
+    pdu_round_trip_one!(data, ironrdp_w365::vdcswitch::pdu::VdcSwitchPdu);
+
+    // Windows 365 device redirection
+    pdu_round_trip_one!(data, ironrdp_w365::battery::BatteryPdu);
+    pdu_round_trip_one!(data, ironrdp_w365::power_request::PowerRequestPdu);
+    pdu_round_trip_one!(data, ironrdp_w365::screen_capture::ScreenCapturePdu);
+    pdu_round_trip_one!(data, ironrdp_rdpexps::pdu::ticket::TicketRequest);
+    pdu_round_trip_one!(data, ironrdp_rdpexps::pdu::driver::DriverRequest);
+
+    // Audio endpoint redirection
+    pdu_round_trip_one!(data, ironrdp_rdpaudio::enumerator::ServerDeviceEnumeratorPdu);
+    pdu_round_trip_one!(data, ironrdp_rdpaudio::enumerator::ClientDeviceEnumeratorPdu);
+    pdu_round_trip_one!(data, ironrdp_rdpaudio::input::SetCaptureDevicePdu);
+    pdu_round_trip_one!(data, ironrdp_rdpaudio::output::SetPlaybackDevicePdu);
+    // TWAIN scanner redirection
+    pdu_round_trip_one!(data, ironrdp_rdptwain::pdu::TwainChannelPdu);
+    pdu_round_trip_one!(data, ironrdp_rdptwain::twain::TwainRequest);
+    pdu_round_trip_one!(data, ironrdp_rdptwain::twain::TwainResponse);
+
+    // Windows App RDS extension channels
+    pdu_round_trip_one!(data, ironrdp_rdsext::monitor_config::pdu::MonitorConfigPdu);
+    pdu_round_trip_one!(data, ironrdp_rdsext::named_pipe::pdu::NamedPipePdu);
+    pdu_round_trip_one!(data, ironrdp_rdsext::notify::NotifyPdu);
+    pdu_round_trip_one!(data, ironrdp_rdsext::remoteapp_aux::RemoteAppAuxPdu);
+    pdu_round_trip_one!(data, ironrdp_rdsext::shell_execute::ShellExecutePdu);
+
+    // RAIL over dynamic channels
+    pdu_round_trip_one!(data, ironrdp_rail::dvc::CapsAdvertisePdu);
+    pdu_round_trip_one!(data, ironrdp_rail::dvc::CapsConfirmPdu);
+    pdu_round_trip_one!(data, ironrdp_rail::dvc::V2CapsAdvertisePdu);
+    pdu_round_trip_one!(data, ironrdp_rail::dvc::V2CapsConfirmPdu);
 
     // RDPSND
     pdu_round_trip_one!(data, ironrdp_rdpsnd::pdu::ServerAudioOutputPdu<'_>);
     pdu_round_trip_one!(data, ironrdp_rdpsnd::pdu::ClientAudioOutputPdu);
+}
+
+/// Bounded package-codec oracle; successful decodes must encode and preserve typed data in both byte orders.
+pub fn rdpear_ndr_round_trip(data: &[u8]) {
+    use ironrdp_rdpear::ndr::{
+        Endianness, KerberosRequest, KerberosResponse, NdrLimits, NdrProfile, NtlmRequest, NtlmResponse,
+    };
+
+    let limits = NdrLimits {
+        max_message_size: 65536,
+        max_allocation: 262144,
+        max_elements: 16384,
+    };
+    macro_rules! check {
+        ($ty:ty) => {
+            for profile in [NdrProfile::Published, NdrProfile::WindowsNative] {
+                if let Ok(value) = <$ty>::decode_with_profile(data, limits, profile) {
+                    for endian in [Endianness::Little, Endianness::Big] {
+                        let bytes = value
+                            .encode_with_profile(endian, limits, profile)
+                            .expect("decoded NDR value must encode");
+                        let decoded =
+                            <$ty>::decode_with_profile(&bytes, limits, profile).expect("encoded NDR value must decode");
+                        assert_eq!(
+                            value, decoded,
+                            "NDR round-trip must preserve typed protocol values"
+                        );
+                    }
+                }
+            }
+        };
+    }
+    check!(KerberosRequest);
+    check!(KerberosResponse);
+    check!(NtlmRequest);
+    check!(NtlmResponse);
 }
 
 /// Round-trip oracle for `ironrdp-egfx` PDU types: `decode` → `encode_vec` → re-`decode`.
@@ -429,6 +678,24 @@ pub fn egfx_avc420_decode(data: &[u8]) {
         if is_avc_format(stream.data) {
             let _ = avc_to_annex_b(stream.data);
         }
+    }
+}
+
+/// Reads arbitrary bytes as H.264 Annex B access units and NAL units, as the web client's
+/// WebCodecs backend does with server data before configuring a decoder.
+pub fn egfx_annex_b(data: &[u8]) {
+    use ironrdp_egfx::annex_b::{AccessUnit, NalUnits, ParameterSets, SequenceParameterSet};
+
+    for unit in NalUnits::new(data) {
+        let _ = SequenceParameterSet::parse(unit);
+    }
+    let _ = SequenceParameterSet::parse(data);
+    let mut sets = ParameterSets::default();
+    let unit = AccessUnit::parse(data);
+    sets.update(&unit);
+    if let Some(key) = sets.key_access_unit(&unit) {
+        assert!(0 < key.sps.width && 0 < key.sps.height);
+        assert!(data.len() <= key.data.len());
     }
 }
 
@@ -574,11 +841,133 @@ pub fn cliprdr_format(input: &[u8]) {
 pub fn channel_process(input: &[u8]) {
     use ironrdp_svc::SvcProcessor as _;
 
+    // A printer with a cache store lets printer cache-data PDUs reach the store; an add event
+    // for its `PRN1` port matches without knowing the printer name.
     let mut rdpdr = ironrdp_rdpdr::Rdpdr::new(Box::new(ironrdp_rdpdr::NoopRdpdrBackend), "Backend".to_owned())
         .with_smartcard(1)
-        .with_drives(None);
+        .with_drives(None)
+        .with_printer_cache_store(std::sync::Arc::new(ironrdp_rdpdr::InMemoryRdpdrPrinterCacheStore::new()))
+        .with_redirected_printer(ironrdp_rdpdr::RdpdrPrinter::new(
+            2,
+            "Printer".to_owned(),
+            "Driver".to_owned(),
+        ));
 
     let _ = rdpdr.process(input);
+    dvc_server_process(input);
+}
+
+fn dvc_server_process(input: &[u8]) {
+    use ironrdp_core::{encode_vec, impl_as_any};
+    use ironrdp_dvc::pdu::{CapabilitiesResponsePdu, CapsVersion, CreateResponsePdu, CreationStatus, DrdynvcClientPdu};
+    use ironrdp_dvc::{DrdynvcServer, DvcMessage, DvcProcessor, DvcServerProcessor};
+    use ironrdp_pdu::PduResult;
+    use ironrdp_svc::SvcProcessor as _;
+
+    let mut server = DrdynvcServer::new().with_dynamic_channel(NoopServerDvc);
+    let _ = server.start();
+    if let Ok(caps) = encode_vec(&DrdynvcClientPdu::Capabilities(CapabilitiesResponsePdu::new(
+        CapsVersion::V3,
+    ))) {
+        let _ = server.process(&caps);
+    }
+    if let Ok(open) = encode_vec(&DrdynvcClientPdu::Create(CreateResponsePdu::new(0, CreationStatus::OK))) {
+        let _ = server.process(&open);
+    }
+    if server.create_channel(NoopServerDvc).is_ok() {
+        let _ = server.close_channel(1);
+    }
+    if server.create_channel(NoopServerDvc).is_ok()
+        && let Ok(decline) = encode_vec(&DrdynvcClientPdu::Create(CreateResponsePdu::new(
+            2,
+            CreationStatus::NO_LISTENER,
+        )))
+    {
+        let _ = server.process(&decline);
+        let _ = server.close_channel(2);
+    }
+    let _ = server.create_channel(NoopServerDvc);
+    let _ = server.process(input);
+    return;
+
+    struct NoopServerDvc;
+
+    impl_as_any!(NoopServerDvc);
+
+    impl DvcProcessor for NoopServerDvc {
+        fn channel_name(&self) -> &str {
+            "fuzz"
+        }
+
+        fn max_message_size(&self) -> Option<usize> {
+            Some(4096)
+        }
+
+        fn start(&mut self, _channel_id: u32) -> PduResult<Vec<DvcMessage>> {
+            Ok(Vec::new())
+        }
+
+        fn process(&mut self, _channel_id: u32, _payload: &[u8]) -> PduResult<Vec<DvcMessage>> {
+            Ok(Vec::new())
+        }
+    }
+
+    impl DvcServerProcessor for NoopServerDvc {}
+}
+
+/// Drives the Easy Print ([MS-RDPEXPS]) processors, whose interface and dialog bookkeeping parses what the server
+/// sends, with the messages `input` carries.
+///
+/// The input is a sequence of messages, each a 16-bit little-endian length then that many bytes, so a run reaches
+/// state one message cannot: an initialized printer, an open dialog, and the callback reporting it.
+///
+/// [MS-RDPEXPS]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpexps/
+pub fn rdpexps_channel_process(input: &[u8]) {
+    use ironrdp_dvc::DvcProcessor as _;
+    use ironrdp_rdpexps::driver::{PrinterDriverClient, PrinterDriverHandler};
+    use ironrdp_rdpexps::pdu::driver::DocumentPropertiesRequest;
+    use ironrdp_rdpexps::ticket::{PrintTicketClient, PrintTicketHandler};
+
+    const CHANNEL_ID: u32 = 1;
+
+    /// Accepts the printer and opens every dialog, so the requests reach the dialog bookkeeping.
+    struct AcceptingDriver;
+
+    impl PrinterDriverHandler for AcceptingDriver {
+        fn initialize_printer(&mut self, _client_printer_id: u32) -> u32 {
+            0
+        }
+
+        fn start_document_properties(&mut self, _channel_id: u32, _request: DocumentPropertiesRequest) -> u32 {
+            0
+        }
+
+        fn start_printer_properties(&mut self, _channel_id: u32, _flags: u32, _server_window: u64) -> u32 {
+            0
+        }
+    }
+
+    struct DefaultTicketHandler;
+
+    impl PrintTicketHandler for DefaultTicketHandler {}
+
+    let mut ticket = PrintTicketClient::new(Box::new(DefaultTicketHandler));
+    let mut driver = PrinterDriverClient::new(Box::new(AcceptingDriver));
+    let _ = ticket.start(CHANNEL_ID);
+    let _ = driver.start(CHANNEL_ID);
+    let mut rest = input;
+    while let [low, high, tail @ ..] = rest {
+        let len = usize::from(u16::from_le_bytes([*low, *high])).min(tail.len());
+        let (message, after) = tail.split_at(len);
+        let _ = ticket.process(CHANNEL_ID, message);
+        let _ = driver.process(CHANNEL_ID, message);
+        // Any dialog the message opened closes, and the server is told.
+        let _ = driver.complete_printer_properties(1, 0);
+        let _ = driver.complete_document_properties(1, 0, message.to_vec());
+        rest = after;
+    }
+    ticket.close(CHANNEL_ID);
+    driver.close(CHANNEL_ID);
 }
 
 pub fn cliprdr_channel_process(input: &[u8]) {
@@ -1245,7 +1634,7 @@ pub fn message_decoding_invariants(data: &[u8]) {
     use ironrdp_pdu::nego::{ConnectionConfirm, ConnectionRequest};
     use ironrdp_pdu::rdp::capability_sets::CapabilitySet;
     use ironrdp_pdu::rdp::headers::ShareControlHeader;
-    use ironrdp_pdu::rdp::{ClientInfoPdu, server_error_info, server_license, vc};
+    use ironrdp_pdu::rdp::{ClientInfoPdu, rdstls, server_error_info, server_license, server_redirection, vc};
     use ironrdp_pdu::x224::X224;
     use ironrdp_pdu::{bitmap, codecs, fast_path, gcc, input, pcb, surface_commands};
 
@@ -1258,6 +1647,11 @@ pub fn message_decoding_invariants(data: &[u8]) {
     decode_size_invariant_one!(data, ClientInfoPdu);
     decode_size_invariant_one!(data, pcb::PreconnectionBlob);
     decode_size_invariant_one!(data, server_error_info::ServerSetErrorInfoPdu);
+    decode_size_invariant_one!(data, server_redirection::ServerRedirectionPdu);
+    decode_size_invariant_one!(data, server_redirection::StandardSecurityServerRedirection);
+    decode_size_invariant_one!(data, rdstls::RdstlsCapabilities);
+    decode_size_invariant_one!(data, rdstls::RdstlsPasswordAuthenticationRequest);
+    decode_size_invariant_one!(data, rdstls::RdstlsAuthenticationResponse);
 
     // Capability sharing. `ShareControlHeader` transits through `CapabilitySet`'s
     // encoder via the Active variants, so the same encoder path exercises both.
@@ -1379,6 +1773,57 @@ pub fn egfx_zgfx_decompress(data: &[u8]) {
     let _ = decompressor.decompress(data, &mut output);
 }
 
+/// Panic and sanitizer oracle for the Alpha codec decoder ([MS-RDPEGFX 2.2.4.3]).
+///
+/// The first four bytes choose the bitmap width and height, so the fuzzer can reach runs that
+/// overrun or undershoot the area as well as the extended run-length encodings.
+///
+/// [MS-RDPEGFX 2.2.4.3]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpegfx/4c14f2a6-a025-476f-aa33-30f1718bd015
+pub fn egfx_alpha_decode(data: &[u8]) {
+    let [w0, w1, h0, h1, stream @ ..] = data else {
+        return;
+    };
+    let width = u16::from_le_bytes([*w0, *w1]);
+    let height = u16::from_le_bytes([*h0, *h1]);
+    let area = usize::from(width) * usize::from(height);
+
+    // oracle: spec MS-RDPEGFX §2.2.4.3 (the segments MUST encode exactly the bitmap area, top-left to
+    // bottom-right)
+    let mut covered = 0usize;
+    let result = ironrdp_graphics::alpha::decode(stream, width, height, |first_pixel, run| {
+        assert_eq!(first_pixel, covered, "runs are contiguous");
+        covered += run.len();
+    });
+    if result.is_ok() {
+        assert_eq!(covered, area, "a decoded stream covers the whole bitmap");
+    }
+}
+
+/// Panic and sanitizer oracle for the RemoteFX message parser and tile decoder
+/// ([MS-RDPRFX 2.2.2]), as the EGFX client runs them on `RDPGFX_CODECID_CAVIDEO` payloads.
+///
+/// [MS-RDPRFX 2.2.2]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdprfx/edd6c368-4f39-420a-bf14-a0e83c654ab7
+pub fn egfx_rfx_decode(data: &[u8]) {
+    use ironrdp_graphics::rfx::{MAX_TILES_PER_MESSAGE, MessageDecoder, TILE_RGBA_LEN, TileDecoder};
+
+    let Ok(message) = MessageDecoder::new().parse(data) else {
+        return;
+    };
+    // oracle: mutant (a parsed message past the documented tile limit)
+    assert!(message.tile_count() <= MAX_TILES_PER_MESSAGE);
+
+    let mut tiles = TileDecoder::new();
+    for frame in &message.frames {
+        let tile_set = &frame.tile_set;
+        for tile in &tile_set.tiles {
+            if let Ok(pixels) = tiles.decode(tile, &tile_set.quants, tile_set.entropy_algorithm) {
+                // oracle: spec MS-RDPRFX §3.1.8.1.1 (a tile is 64x64 pixels)
+                assert_eq!(pixels.len(), TILE_RGBA_LEN);
+            }
+        }
+    }
+}
+
 /// Surface-lifecycle state-machine oracle for the EGFX graphics pipeline client.
 ///
 /// Sibling of [`egfx_multi_frame`] with two distinct properties:
@@ -1406,7 +1851,7 @@ pub fn egfx_zgfx_decompress(data: &[u8]) {
 ///
 /// - Client retains a surface after `DeleteSurface` (model removed it, client did not).
 /// - Client clobbers `is_mapped` on a surface that did not receive `MapSurfaceToOutput`.
-/// - Client fails to clear all surfaces on `ResetGraphics`.
+/// - Client drops a surface on `ResetGraphics`.
 /// - Client increments `total_frames_decoded` on a PDU other than `EndFrame`.
 ///
 /// The model encodes the implementation's current documented behavior (e.g.,
@@ -1504,9 +1949,9 @@ pub fn egfx_surface_state(data: &[u8]) {
         fn apply(&mut self, pdu: &GfxPdu) {
             match pdu {
                 GfxPdu::ResetGraphics(_) => {
-                    // Per `handle_reset_graphics`: implicitly destroys all surfaces.
-                    // `total_frames_decoded` is NOT reset (running counter survives).
-                    self.surfaces.clear();
+                    // MS-RDPEGFX 3.3.5.14: a reset resizes only the Graphics Output Buffer, so
+                    // surfaces outlive it with their mappings. `total_frames_decoded` is NOT reset
+                    // (running counter survives).
                 }
                 GfxPdu::CreateSurface(p) => {
                     // Per `handle_create_surface`: zero-dimension surfaces are silently
@@ -1642,5 +2087,166 @@ pub fn egfx_surface_state(data: &[u8]) {
             expected.total_frames_decoded,
             "total_frames_decoded mismatch"
         );
+    }
+}
+
+/// Wave codec oracle for audio output and input.
+///
+/// The input starts with a `WAVEFORMATEX` (with its extra bytes) selecting the codec and its
+/// parameters, followed by wave data. Decoding hostile wave data, and re-encoding what it decoded
+/// to, must not panic for any format the codecs accept.
+pub fn rdpsnd_codec_decode(data: &[u8]) {
+    use ironrdp_core::{Decode as _, ReadCursor};
+    use ironrdp_rdpsnd::codec::{AudioDecoder, AudioEncoder};
+    use ironrdp_rdpsnd::pdu::AudioFormat;
+
+    let mut cursor = ReadCursor::new(data);
+    let Ok(format) = AudioFormat::decode(&mut cursor) else {
+        return;
+    };
+    let Ok(mut decoder) = AudioDecoder::new(&format) else {
+        return;
+    };
+    let mut pcm = Vec::new();
+    let _ = decoder.decode(cursor.remaining(), &mut pcm);
+
+    if let Ok(mut encoder) = AudioEncoder::new(&format) {
+        let mut encoded = Vec::new();
+        encoder.encode(&pcm, &mut encoded);
+    }
+}
+
+/// Panic oracle for the NSCodec decoder ([MS-RDPNSC 2.2.2]).
+///
+/// The first two bytes give the width and height, kept below 256 so the planes the decoder
+/// allocates stay small; the rest is the compressed bitmap stream.
+/// A successful decode must yield four bytes per pixel.
+///
+/// [MS-RDPNSC 2.2.2]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpnsc/412416a7-6721-440d-ac4b-1d1311c85cb5
+pub fn nscodec_decode(data: &[u8]) {
+    let [width, height, stream @ ..] = data else {
+        return;
+    };
+    let (width, height) = (u16::from(*width), u16::from(*height));
+    if let Ok(pixels) = ironrdp_graphics::nscodec::decode(stream, width, height) {
+        assert_eq!(pixels.len(), usize::from(width) * usize::from(height) * 4);
+    }
+}
+
+/// Multiparty channel oracle ([MS-RDPEMC]).
+///
+/// Decodes the input as a channel message of packed orders and feeds it to the client and server
+/// processors; every order decoded must encode and decode back to an equal order.
+///
+/// [MS-RDPEMC]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpemc/
+pub fn encomsp_decode(data: &[u8]) {
+    use ironrdp_assistance::encomsp::client::{EncomspClient, EncomspClientHandler};
+    use ironrdp_assistance::encomsp::pdu::{ChangeParticipantControlLevelPdu, EncomspOrder, decode_orders};
+    use ironrdp_assistance::encomsp::server::{EncomspServer, EncomspServerHandler};
+    use ironrdp_svc::SvcProcessor as _;
+
+    if let Ok(orders) = decode_orders(data) {
+        for order in orders {
+            // A decoded order is never larger than the bytes it came from, so its ORDER_HDR Length fits.
+            let encoded = ironrdp_core::encode_vec(&order).expect("a decoded encomsp order must encode");
+            let decoded: EncomspOrder = ironrdp_core::decode(&encoded).expect("an encoded encomsp order must decode");
+            assert_eq!(decoded, order, "an encomsp order changed across encoding and decoding");
+        }
+    }
+
+    let _ = EncomspClient::new(Box::new(FuzzEncomspHandler)).process(data);
+    let _ = EncomspServer::new(Box::new(FuzzEncomspHandler)).process(data);
+    return;
+
+    #[derive(Debug)]
+    struct FuzzEncomspHandler;
+
+    impl EncomspClientHandler for FuzzEncomspHandler {}
+
+    impl EncomspServerHandler for FuzzEncomspHandler {
+        fn change_participant_control_level(&mut self, _pdu: ChangeParticipantControlLevelPdu) -> Vec<EncomspOrder> {
+            Vec::new()
+        }
+    }
+}
+
+/// Drawing order oracle ([MS-RDPEGDI] 2.2.2).
+///
+/// The first byte picks the framing (slow-path or Fast-Path Orders update). The rest is an orders
+/// update; one decoder then reads it a second time, so orders decode against the primary-order
+/// state the first pass left behind, as consecutive updates do. A first pass that fails leaves the
+/// decoder failed, so the decoder is reset before the second pass in that case.
+///
+/// [MS-RDPEGDI]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpegdi
+pub fn drawing_orders_decode(data: &[u8]) {
+    use ironrdp_core::ReadCursor;
+    use ironrdp_pdu::orders::OrderDecoder;
+
+    let Some((&selector, update)) = data.split_first() else {
+        return;
+    };
+    let mut decoder = OrderDecoder::new();
+    for _ in 0..2 {
+        let mut src = ReadCursor::new(update);
+        let result = if selector & 0x01 == 0 {
+            decoder.decode_slow_path_update(&mut src)
+        } else {
+            decoder.decode_fast_path_update(&mut src)
+        };
+        if result.is_err() {
+            decoder.reset();
+        }
+    }
+}
+
+/// Remote Assistance oracle ([MS-RA], [MS-RAI]).
+///
+/// Feeds the input to the invitation parser, as text and as bytes, to the expert blob parser, to the PassStub decryption,
+/// to the channel PDU decoder, and to both channel processors after their handshakes started.
+pub fn remdesk_decode(data: &[u8]) {
+    use ironrdp_assistance::invitation::{ExpertBlob, Invitation, decrypt_pass_stub};
+    use ironrdp_assistance::remdesk::{
+        RaErrorCode, RaProtocolVersion, RemdeskClient, RemdeskClientConfig, RemdeskClientHandler, RemdeskPdu,
+        RemdeskServer, RemdeskServerHandler,
+    };
+    use ironrdp_svc::SvcProcessor as _;
+
+    let _ = Invitation::parse_bytes(data, Some("password"));
+    if let Ok(text) = core::str::from_utf8(data) {
+        let _ = Invitation::parse(text, None);
+        let _ = ExpertBlob::parse(text);
+    }
+    let _ = decrypt_pass_stub("password", data);
+    let _ = ironrdp_core::decode::<RemdeskPdu>(data);
+
+    for version in [RaProtocolVersion::V1, RaProtocolVersion::V2] {
+        let config = RemdeskClientConfig {
+            version,
+            ra_connection_string: "connection".to_owned(),
+            expert_name: "expert".to_owned(),
+            encrypted_pass_stub: vec![0; 16],
+        };
+        let mut client = RemdeskClient::new(config, Box::new(FuzzRemdeskHandler));
+        let _ = client.start();
+        let _ = client.process(data);
+    }
+
+    let mut server = RemdeskServer::new(Box::new(FuzzRemdeskHandler));
+    let _ = server.start();
+    let _ = server.process(data);
+    return;
+
+    struct FuzzRemdeskHandler;
+
+    impl RemdeskClientHandler for FuzzRemdeskHandler {}
+
+    impl RemdeskServerHandler for FuzzRemdeskHandler {
+        fn authenticate(&mut self, _ra_connection_string: &str, _expert_blob: &str) -> RaErrorCode {
+            RaErrorCode::NO_ERROR
+        }
+
+        fn verify_password(&mut self, _expert_blob: &str, _encrypted_password: Option<&[u8]>) -> RaErrorCode {
+            RaErrorCode::NO_ERROR
+        }
     }
 }

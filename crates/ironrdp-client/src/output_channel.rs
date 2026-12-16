@@ -11,6 +11,7 @@
 //! channel a given event arrived on.
 
 use core::num::NonZeroU16;
+use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
 
 use ironrdp_graphics::pointer::DecodedPointer;
@@ -138,6 +139,8 @@ struct LatestSlots {
 pub struct OutputEventSender {
     must_deliver: mpsc::Sender<RdpOutputEvent>,
     latest: Arc<LatestSlots>,
+    /// Events raised from synchronous callbacks, waiting for the session loop to deliver them.
+    deferred: Arc<Mutex<VecDeque<RdpOutputEvent>>>,
 }
 
 /// Receiving half of the output-event channel.
@@ -160,6 +163,7 @@ pub fn output_channel(capacity: usize) -> (OutputEventSender, OutputEventReceive
     let sender = OutputEventSender {
         must_deliver: must_deliver_tx,
         latest: Arc::clone(&latest),
+        deferred: Arc::default(),
     };
     let receiver = OutputEventReceiver {
         must_deliver: must_deliver_rx,
@@ -169,11 +173,37 @@ pub fn output_channel(capacity: usize) -> (OutputEventSender, OutputEventReceive
 }
 
 impl OutputEventSender {
+    /// Clears a pending pointer appearance when committing a connection-boundary control event.
+    ///
+    /// [`OutputEventReceiver::recv`] prioritizes [`DropPolicy::MustDeliver`] over
+    /// [`DropPolicy::LatestOnly`], so an unconsumed pointer appearance from before the boundary
+    /// would otherwise be delivered after the boundary event.
+    fn invalidate_latest_for(&self, event: &RdpOutputEvent) {
+        if matches!(
+            event,
+            RdpOutputEvent::Connected
+                | RdpOutputEvent::DisplayResizeFallback(_)
+                | RdpOutputEvent::ServerRedirected { .. }
+                | RdpOutputEvent::Terminated(_)
+                | RdpOutputEvent::ConnectionFailure(_)
+        ) {
+            let _ = self.latest.pointer_appearance.try_take();
+        }
+    }
+
     /// Sends `event`, blocking only if its policy is [`DropPolicy::MustDeliver`]
     /// and the channel is full.
     pub async fn send(&self, event: RdpOutputEvent) -> Result<(), mpsc::error::SendError<RdpOutputEvent>> {
         match Self::split(event) {
-            Ok(must_deliver) => self.must_deliver.send(must_deliver).await,
+            Ok(must_deliver) => {
+                let permit = match self.must_deliver.reserve().await {
+                    Ok(permit) => permit,
+                    Err(_) => return Err(mpsc::error::SendError(must_deliver)),
+                };
+                self.invalidate_latest_for(&must_deliver);
+                permit.send(must_deliver);
+                Ok(())
+            }
             Err(latest) => {
                 self.send_latest(latest);
                 Ok(())
@@ -192,7 +222,14 @@ impl OutputEventSender {
         match Self::split(event) {
             Ok(must_deliver) => {
                 tokio::select! {
-                    result = self.must_deliver.send(must_deliver) => result.map(|()| true),
+                    permit = self.must_deliver.reserve() => match permit {
+                        Ok(permit) => {
+                            self.invalidate_latest_for(&must_deliver);
+                            permit.send(must_deliver);
+                            Ok(true)
+                        }
+                        Err(_) => Err(mpsc::error::SendError(must_deliver)),
+                    },
                     _ = close_receiver.changed() => Ok(false),
                 }
             }
@@ -203,6 +240,65 @@ impl OutputEventSender {
         }
     }
 
+    /// Queues `event` for [`Self::send_deferred`] without blocking or dropping it.
+    ///
+    /// For callbacks that run synchronously inside the session loop, such as dynamic channel handlers, which cannot
+    /// `.await` and must not lose a [`DropPolicy::MustDeliver`] event to a full channel.
+    /// Clones of this sender share one queue.
+    #[cfg(any(
+        feature = "w365",
+        feature = "multipoint",
+        feature = "remote-assistance",
+        feature = "rdsredir",
+        all(windows, feature = "wslg")
+    ))]
+    pub(crate) fn defer(&self, event: RdpOutputEvent) {
+        self.deferred.lock().expect("not poisoned").push_back(event);
+    }
+
+    /// Sends every event queued by [`Self::defer`] in order, each as [`Self::send_cancellable`] would.
+    ///
+    /// Yields `Ok(false)` if `close_receiver` fires first; events not sent yet, including the one waiting for room,
+    /// stay queued.
+    pub(crate) async fn send_deferred(
+        &self,
+        close_receiver: &mut watch::Receiver<bool>,
+    ) -> Result<bool, mpsc::error::SendError<RdpOutputEvent>> {
+        loop {
+            let Some(event) = self.deferred.lock().expect("not poisoned").pop_front() else {
+                return Ok(true);
+            };
+            match Self::split(event) {
+                Ok(must_deliver) => {
+                    // Waiting for a permit rather than inside `send` keeps the event if the close wins.
+                    tokio::select! {
+                        permit = self.must_deliver.reserve() => match permit {
+                            Ok(permit) => {
+                                self.invalidate_latest_for(&must_deliver);
+                                permit.send(must_deliver);
+                            }
+                            Err(_) => return Err(mpsc::error::SendError(must_deliver)),
+                        },
+                        _ = close_receiver.changed() => {
+                            self.deferred.lock().expect("not poisoned").push_front(must_deliver);
+                            return Ok(false);
+                        }
+                    }
+                }
+                Err(latest) => self.send_latest(latest),
+            }
+        }
+    }
+
+    #[cfg(feature = "__test")]
+    #[doc(hidden)]
+    pub async fn __test_send_deferred(
+        &self,
+        close_receiver: &mut watch::Receiver<bool>,
+    ) -> Result<bool, mpsc::error::SendError<RdpOutputEvent>> {
+        self.send_deferred(close_receiver).await
+    }
+
     /// Best-effort send used for out-of-band producers (e.g. a Hyper-V
     /// framebuffer callback) that cannot `.await`. [`DropPolicy::MustDeliver`]
     /// events use `try_send` and are dropped, matching a plain channel's
@@ -210,7 +306,15 @@ impl OutputEventSender {
     /// succeed.
     pub fn try_send(&self, event: RdpOutputEvent) -> Result<(), mpsc::error::TrySendError<RdpOutputEvent>> {
         match Self::split(event) {
-            Ok(must_deliver) => self.must_deliver.try_send(must_deliver),
+            Ok(must_deliver) => match self.must_deliver.try_reserve() {
+                Ok(permit) => {
+                    self.invalidate_latest_for(&must_deliver);
+                    permit.send(must_deliver);
+                    Ok(())
+                }
+                Err(mpsc::error::TrySendError::Full(())) => Err(mpsc::error::TrySendError::Full(must_deliver)),
+                Err(mpsc::error::TrySendError::Closed(())) => Err(mpsc::error::TrySendError::Closed(must_deliver)),
+            },
             Err(latest) => {
                 self.send_latest(latest);
                 Ok(())

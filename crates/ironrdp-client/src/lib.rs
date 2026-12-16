@@ -7,12 +7,291 @@
 #![allow(clippy::cast_possible_wrap)]
 #![allow(clippy::cast_sign_loss)]
 
+#[cfg(all(windows, feature = "dvc-com-plugin"))]
+pub mod addins;
+#[cfg(feature = "remote-assistance")]
+pub mod assistance;
+#[cfg(feature = "sound")]
+pub mod audio;
+#[cfg(feature = "audio-endpoints")]
+pub mod audio_endpoints;
+#[cfg(all(feature = "gateway", feature = "entra-auth"))]
+pub mod avd;
+#[cfg(feature = "camera")]
+pub mod camera;
+#[cfg(feature = "cloud")]
+pub mod cloud;
+#[cfg(feature = "w365")]
+pub mod cloud_pc_policy;
 pub mod config;
-pub mod output_channel;
-pub mod rail;
-pub mod rdp;
+#[cfg(all(windows, feature = "easy-print"))]
+mod easy_print;
+pub mod egfx_cache;
+#[cfg(feature = "entra-auth")]
+pub mod entra;
+pub mod h264;
+#[cfg(windows)]
+mod hvsocket;
+#[cfg(feature = "entra-auth")]
+pub mod interactive_entra;
+#[cfg(feature = "multipoint")]
+pub mod multipoint;
 
-#[cfg(all(windows, feature = "clipboard"))]
+// Only the interactive Entra tests use rstest.
+#[cfg(all(test, not(feature = "entra-auth")))]
+use rstest as _;
+pub mod output_channel;
+#[cfg(feature = "pnp")]
+pub mod pnp;
+pub use ironrdp_rail::client as rail;
+#[cfg(feature = "rail-dvc")]
+mod rail_dvc;
+pub mod rdp;
+#[cfg(feature = "rdsext")]
+pub mod rdsext;
+#[cfg(feature = "rdsredir")]
+pub mod rdsredir;
+#[cfg(feature = "telemetry")]
+pub mod telemetry;
+#[cfg(feature = "text-input")]
+mod text_input;
+#[cfg(feature = "twain")]
+mod twain;
+#[cfg(feature = "video")]
+pub mod video;
+#[cfg(all(windows, feature = "wslg"))]
+mod wslg;
+
+#[cfg(feature = "__test")]
+#[doc(hidden)]
+pub fn __test_apply_server_redirection(
+    config: &mut config::Config,
+    redirection: &ironrdp_pdu::rdp::server_redirection::ServerRedirectionPdu,
+) -> ironrdp_connector::ConnectorResult<String> {
+    redirection::apply_server_redirection(config, redirection)
+}
+
+#[cfg(feature = "__test")]
+#[doc(hidden)]
+pub fn __test_check_target_certificate(
+    config: &config::Config,
+    certificate: &[u8],
+) -> ironrdp_connector::ConnectorResult<()> {
+    rdp::__test_check_target_certificate(config, certificate)
+}
+
+/// The backend a RemoteApp session gives the graphics redirection channel when `wslgsharedmemorypath` names
+/// `directory`: it maps pool sections inside that object directory and defers window surface updates to `output`.
+#[cfg(all(windows, feature = "wslg", feature = "__test"))]
+#[doc(hidden)]
+pub fn __test_wslg_presenter(
+    directory: &str,
+    output: output_channel::OutputEventSender,
+) -> Box<dyn ironrdp_gfxredir::GfxRedirBackend> {
+    Box::new(wslg::SharedMemoryPresenter::new(directory.to_owned(), output))
+}
+
+/// Reads the ShellExecute redirection rules of a broker's `shellExecuteRedirectionClientSettings` object.
+#[cfg(all(
+    feature = "__test",
+    feature = "rdsredir",
+    feature = "gateway",
+    feature = "entra-auth"
+))]
+#[doc(hidden)]
+pub fn __test_broker_allow_list(settings: &serde_json::Value) -> Vec<String> {
+    rdsredir::broker_allow_list(settings)
+}
+
+#[cfg(feature = "__test")]
+#[doc(hidden)]
+pub fn __test_reconnect_through_broker(config: &mut config::Config) -> bool {
+    redirection::reconnect_through_broker(config)
+}
+
+#[cfg(feature = "__test")]
+#[doc(hidden)]
+pub fn __test_build_connector(
+    config: &config::Config,
+    auto_reconnect_cookie: Option<&ironrdp_pdu::rdp::session_info::ServerAutoReconnect>,
+) -> ironrdp_connector::ConnectorResult<ironrdp_connector::ClientConnector> {
+    rdp::__test_build_connector(config, auto_reconnect_cookie)
+}
+
+/// Builds the connector as [`__test_build_connector`] does, with `rdpdr_factory` building the RDPDR backends.
+#[cfg(all(feature = "__test", feature = "rdpdr"))]
+#[doc(hidden)]
+pub fn __test_build_connector_with_rdpdr(
+    config: &config::Config,
+    rdpdr_factory: Box<dyn ironrdp_rdpdr::RdpdrBackendFactory + Send>,
+) -> ironrdp_connector::ConnectorResult<ironrdp_connector::ClientConnector> {
+    rdp::__test_build_connector_with_rdpdr(config, rdpdr_factory)
+}
+
+/// Builds the connector as [`__test_build_connector`] does, with `cliprdr_factory` building the clipboard backends.
+#[cfg(all(feature = "__test", feature = "clipboard"))]
+#[doc(hidden)]
+pub fn __test_build_connector_with_clipboard(
+    config: &config::Config,
+    cliprdr_factory: Box<dyn ironrdp_cliprdr::backend::CliprdrBackendFactory + Send>,
+) -> ironrdp_connector::ConnectorResult<ironrdp_connector::ClientConnector> {
+    rdp::__test_build_connector_with_clipboard(config, None, cliprdr_factory)
+}
+
+/// Sends a clipboard backend message as the active session does and returns the dynamic channel batch, if any, and the stage outputs.
+#[cfg(all(feature = "__test", feature = "clipboard"))]
+#[doc(hidden)]
+pub fn __test_process_clipboard_message(
+    active_stage: &mut ironrdp_session::ActiveStage,
+    message: ironrdp_cliprdr::backend::ClipboardMessage,
+) -> ironrdp_session::SessionResult<(
+    Option<ironrdp_dvc::DvcMessageBatch>,
+    Vec<ironrdp_session::ActiveStageOutput>,
+)> {
+    rdp::__test_process_clipboard_message(active_stage, message)
+}
+
+/// Sends a RAIL input event as the active session does and returns the dynamic channel batch, if any, and the stage outputs.
+#[cfg(feature = "__test")]
+#[doc(hidden)]
+pub fn __test_process_rail_input(
+    active_stage: &mut ironrdp_session::ActiveStage,
+    event: rail::RailInputEvent,
+) -> (
+    Option<ironrdp_dvc::DvcMessageBatch>,
+    Vec<ironrdp_session::ActiveStageOutput>,
+) {
+    rdp::__test_process_rail_input(active_stage, event)
+}
+
+/// Hands what the RAIL dynamic channel received to the RAIL processor, as the active session does after each
+/// iteration, and returns the dynamic channel batch, if any, and the stage outputs.
+#[cfg(all(feature = "__test", feature = "rail-dvc"))]
+#[doc(hidden)]
+pub fn __test_pump_rail_dvc(
+    active_stage: &mut ironrdp_session::ActiveStage,
+) -> ironrdp_session::SessionResult<(
+    Option<ironrdp_dvc::DvcMessageBatch>,
+    Vec<ironrdp_session::ActiveStageOutput>,
+)> {
+    let mut outputs = Vec::new();
+    let mut dvc_batch = None;
+    // With no batch before them, tunneled answers take `dvc_batch`, so nothing goes to the second list.
+    svc_transport::push(
+        rail_dvc::pump(active_stage)?,
+        &mut outputs,
+        &mut dvc_batch,
+        &mut Vec::new(),
+    );
+    Ok((dvc_batch, outputs))
+}
+
+/// An input channel whose queue of ordered protocol events, which Remote Assistance control requests use, stays open.
+#[cfg(feature = "__test")]
+#[doc(hidden)]
+pub fn __test_ordered_input_channel() -> (
+    rdp::RdpInputSender,
+    tokio::sync::mpsc::UnboundedReceiver<rdp::RdpInputEvent>,
+) {
+    rdp::__test_ordered_input_channel()
+}
+
+/// Creates the processor of one TWAIN channel instance with the handler `make_handler` builds around its responder,
+/// and returns it with the receiver of the input events the responder queues for the session.
+#[cfg(all(feature = "__test", feature = "twain"))]
+#[doc(hidden)]
+pub fn __test_twain_channel(
+    make_handler: impl FnOnce(ironrdp_rdptwain_native::TwainResponder) -> Box<dyn ironrdp_rdptwain::TwainHandler>,
+) -> (
+    Box<dyn ironrdp_dvc::DvcProcessor>,
+    tokio::sync::mpsc::Receiver<rdp::RdpInputEvent>,
+) {
+    rdp::__test_twain_channel(make_handler)
+}
+
+/// Opens the TCP connection to a Remote Assistance novice as the client does, racing `addresses`.
+#[cfg(all(feature = "__test", feature = "remote-assistance"))]
+#[doc(hidden)]
+pub async fn __test_connect_remote_assistance(
+    addresses: &[assistance::MachineAddress],
+    attempt_timeout: Option<core::time::Duration>,
+) -> ironrdp_connector::ConnectorResult<tokio::net::TcpStream> {
+    rdp::__test_connect_remote_assistance(addresses, attempt_timeout).await
+}
+
+/// Sends a Remote Assistance control request as the active session does and returns the stage outputs.
+#[cfg(all(feature = "__test", feature = "remote-assistance"))]
+#[doc(hidden)]
+pub fn __test_remote_assistance_control(
+    active_stage: &mut ironrdp_session::ActiveStage,
+    interact: bool,
+) -> ironrdp_session::SessionResult<Vec<ironrdp_session::ActiveStageOutput>> {
+    rdp::__test_remote_assistance_control(active_stage, interact)
+}
+
+/// Routes input events as the active session does and returns the core input batch, if any, and the stage outputs.
+#[cfg(feature = "__test")]
+#[doc(hidden)]
+pub fn __test_process_input(
+    active_stage: &mut ironrdp_session::ActiveStage,
+    image: &mut ironrdp_session::image::DecodedImage,
+    events: &[ironrdp_pdu::input::fast_path::FastPathInputEvent],
+) -> ironrdp_session::SessionResult<(
+    Option<ironrdp_dvc::DvcMessageBatch>,
+    Vec<ironrdp_session::ActiveStageOutput>,
+)> {
+    rdp::__test_process_input(active_stage, image, events)
+}
+
+#[cfg(feature = "__test")]
+#[doc(hidden)]
+pub async fn __test_send_connect_time_network_characteristics(
+    output_event_sender: &output_channel::OutputEventSender,
+    network: ironrdp_connector::NetworkCharacteristics,
+    close_receiver: &mut tokio::sync::watch::Receiver<bool>,
+) -> bool {
+    rdp::__test_send_connect_time_network_characteristics(output_event_sender, network, close_receiver).await
+}
+
+#[cfg(any(feature = "cloud", feature = "entra-auth"))]
+fn http_client_builder() -> std::io::Result<reqwest::ClientBuilder> {
+    let builder = reqwest::Client::builder();
+    #[cfg(any(feature = "rustls", feature = "rustls-ring"))]
+    let builder = builder.use_preconfigured_tls(ironrdp_tls::rustls_client_config(
+        ironrdp_tls::CertificateValidation::Strict,
+        "",
+        None,
+    )?);
+    #[cfg(all(not(any(feature = "rustls", feature = "rustls-ring")), feature = "native-tls"))]
+    let builder = builder.use_native_tls();
+    #[cfg(not(any(feature = "rustls", feature = "rustls-ring", feature = "native-tls")))]
+    return Err(std::io::Error::other(
+        "either the `rustls`, `rustls-ring`, or `native-tls` feature must be enabled for HTTPS requests",
+    ));
+    #[cfg(any(feature = "rustls", feature = "rustls-ring", feature = "native-tls"))]
+    Ok(builder)
+}
+
+/// USB device redirection backend (MS-RDPEUSB), re-exported for device selection.
+#[cfg(feature = "usb")]
+pub use ironrdp_rdpeusb_native as usb;
+
+#[cfg(all(any(windows, target_os = "linux"), feature = "clipboard"))]
 mod clipboard;
+mod mouse_cursor;
+mod redirection;
+mod svc_transport;
+#[cfg(not(feature = "__test"))]
+#[expect(
+    unreachable_pub,
+    reason = "items are pub for the integration test suite under the __test feature"
+)]
+mod timezone;
+#[cfg(feature = "__test")]
+#[doc(hidden)]
+pub mod timezone;
+
+#[cfg(feature = "usb")]
+mod urbdrc;
 
 mod ws;

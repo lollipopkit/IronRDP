@@ -100,7 +100,7 @@ RDPDR channel implementation.
 
 #### [`crates/ironrdp-rdpsnd`](./crates/ironrdp-rdpsnd)
 
-RDPSND static channel for audio output implemented as described in MS-RDPEA.
+Audio output channels (the static RDPSND channel and the AUDIO_PLAYBACK_DVC dynamic channels), wave codecs and a jitter-buffer policy, implemented as described in MS-RDPEA.
 
 #### [`crates/ironrdp-egfx`](./crates/ironrdp-egfx)
 
@@ -110,28 +110,121 @@ EGFX dynamic channel implemented as described in MS-RDPEGFX.
 
 AUDIO_INPUT dynamic channel for client microphone capture implemented as described in MS-RDPEAI.
 
+#### [`crates/ironrdp-rdpaudio`](./crates/ironrdp-rdpaudio)
+
+Audio endpoint redirection dynamic channel clients and PDU codecs (`RDPAUDIO_DEVICE_ENUMERATOR`, `RDPAUDIO_OUTPUT_DATA`, `RDPAUDIO_INPUT_DATA`), following the Windows App client because no Microsoft Open Specification documents the channels.
+The data channels reuse the `ironrdp-rdpsnd` and `ironrdp-rdpeai` clients; the crate takes the endpoint list from its caller, reports endpoint selections through handlers, and performs no I/O.
+
+#### [`crates/ironrdp-rdpeusb`](./crates/ironrdp-rdpeusb)
+
+URBDRC dynamic channel state machines, PDU codecs, and USB device backend interfaces implemented as described in MS-RDPEUSB.
+The crate performs no USB I/O; host device access belongs to a backend.
+
+#### [`crates/ironrdp-rdpepnp`](./crates/ironrdp-rdpepnp)
+
+PNPDR and FileRedirectorChannel dynamic channel clients and PDU codecs implemented as described in MS-RDPEPNP.
+The crate performs no device I/O; an embedder supplies the device descriptions and a backend that opens and drives file handles.
+
 #### [`crates/ironrdp-rdpecam`](./crates/ironrdp-rdpecam)
 
 Video capture dynamic channel client and backend boundary implemented as described in MS-RDPECAM.
 The crate performs no camera I/O and advertises only devices explicitly supplied by its caller.
+The Windows Media Foundation capture backend lives in [`crates/ironrdp-rdpecam-native`](./crates/ironrdp-rdpecam-native).
+
+#### [`crates/ironrdp-egfx-native`](./crates/ironrdp-egfx-native)
+
+Native H.264 decoders for the `ironrdp-egfx` decoder trait; on Windows, the Media Foundation decoder transform.
+
+#### [`crates/ironrdp-rdpegt`](./crates/ironrdp-rdpegt)
+
+Geometry tracking dynamic channel client and PDU codecs implemented as described in MS-RDPEGT.
+
+#### [`crates/ironrdp-rdpevor`](./crates/ironrdp-rdpevor)
+
+Video optimized remoting dynamic channel clients implemented as described in MS-RDPEVOR.
+Its presenter decodes H.264 through the `ironrdp-egfx` decoder trait and places pictures with MS-RDPEGT geometry; it performs no I/O and takes time from a caller-supplied clock.
 
 #### [`crates/ironrdp-rdpel`](./crates/ironrdp-rdpel)
 
 Location dynamic channel client and PDU codecs implemented as described in MS-RDPEL.
 The crate forwards only location data supplied by its caller and performs no location acquisition or I/O.
 
+#### [`crates/ironrdp-rdpet`](./crates/ironrdp-rdpet)
+
+Telemetry dynamic channel client and PDU codec implemented as described in MS-RDPET.
+The crate sends only the connection milestones measured by its caller and reads no clock.
+
+#### [`crates/ironrdp-rdpemsc`](./crates/ironrdp-rdpemsc)
+
+Mouse cursor dynamic channel client, server, and PDU codecs implemented as described in MS-RDPEMSC.
+The client queues pointer updates for the caller, which applies them through its existing MS-RDPBCGR pointer handling; the crate performs no I/O.
+
+#### [`crates/ironrdp-gfxredir`](./crates/ironrdp-gfxredir)
+
+RemoteApp graphics redirection dynamic channel client and PDU codecs, following FreeRDP's `gfxredir` channel since the channel has no published specification.
+The server presents RemoteApp windows from buffers in shared memory pools, as WSLg's compositor does; the crate performs no I/O, and an embedder maps the pools and shows the windows.
+
+#### [`crates/ironrdp-rdpadrv`](./crates/ironrdp-rdpadrv)
+
+Audio level and drive letter persistence dynamic channel clients, servers, and PDU codecs implemented as described in MS-RDPADRV.
+The crate reports the values a session wants persisted through handlers and performs no storage or I/O.
+
+#### [`crates/ironrdp-rdpetxt`](./crates/ironrdp-rdpetxt)
+
+Text input dynamic channel client, server, and PDU codecs implemented as described in MS-RDPETXT.
+The client tracks the focused remote edit control and inserts text committed by its caller; it hosts no input method and performs no I/O.
+
+#### [`crates/ironrdp-rdpeci`](./crates/ironrdp-rdpeci)
+
+Core input dynamic channel client processor and PDU codecs implemented as described in MS-RDPECI.
+Input events reuse the fast-path input event type from `ironrdp-pdu`, whose wire format the channel shares.
+
+#### [`crates/ironrdp-w365`](./crates/ironrdp-w365)
+
+Windows 365 battery status, power request, screen capture redirection, and virtual desktop control dynamic channel clients and PDU codecs, following the Windows App client because no Microsoft Open Specification documents the channels.
+The crate takes battery readings and screenshots from its caller, reports power-request changes, save results, and switch-to-local and local-action requests through handlers, and performs no I/O.
+
+#### [`crates/ironrdp-rdpexps`](./crates/ironrdp-rdpexps)
+
+XPS print (Easy Print) printer ticket and printer driver dynamic channel clients and PDU codecs, as described in MS-RDPEXPS.
+The crate answers each request through a handler that stands for the client printer driver, reports closed asynchronous properties dialogs through its processor, and performs no I/O.
+The Windows handlers live in the `easy_print` module of [`crates/ironrdp-rdpdr-native`](./crates/ironrdp-rdpdr-native), next to the printer backend that prints the XPS jobs.
+
+#### [`crates/ironrdp-rdptwain`](./crates/ironrdp-rdptwain)
+
+TWAIN scanner redirection dynamic channel client and PDU codecs, following the Windows App client because no Microsoft Open Specification documents the channel.
+The crate forwards each TWAIN request to a local data source manager through a handler and performs no I/O.
+The local backends live in [`crates/ironrdp-rdptwain-native`](./crates/ironrdp-rdptwain-native).
+
+#### [`crates/ironrdp-rdsext`](./crates/ironrdp-rdsext)
+
+Named pipe redirection, UI Automation notify, monitor configuration, ShellExecute redirection, and RemoteApp auxiliary redirection dynamic channel clients and PDU codecs, following the Windows clients because no Microsoft Open Specification documents the channels.
+The crate takes monitor descriptions and pipe data from its caller, reports pipe events and server notifications through handlers, asks handlers whether to open a URI and to change the desktop composition priority, and performs no I/O.
+
 #### [`crates/ironrdp-rdpewa`](./crates/ironrdp-rdpewa)
 
 RDPEWA dynamic virtual channel for WebAuthn redirection as described in MS-RDPEWA.
 The Windows backend lives in [`crates/ironrdp-rdpewa-native`](./crates/ironrdp-rdpewa-native).
 
+#### [`crates/ironrdp-rdpear`](./crates/ironrdp-rdpear)
+
+Authentication-redirection dynamic channel framing, borrowed DER inner-packet codecs, portable NDR wire profiles, and an encrypted-payload backend boundary as described in MS-RDPEAR.
+The crate performs no authentication or I/O and does not enable Remote Credential Guard by itself.
+
+#### [`crates/ironrdp-assistance`](./crates/ironrdp-assistance)
+
+Remote Assistance building blocks: the session-initialization channel (`remdesk`, MS-RA) with its expert (client) and novice (server) processors, the multiparty channel (`encomsp`, MS-RDPEMC) with its client and server processors, and parsing of `.msrcincident` invitations with LHTICKET decryption and PassStub encryption (MS-RAI, following FreeRDP).
+The crate takes invitation text and passwords from its caller, has handlers judge credentials and report outcomes, and performs no I/O.
+
 #### [`crates/ironrdp-connector`](./crates/ironrdp-connector)
 
 State machines to drive an RDP connection sequence.
+The experimental `remote-guard` feature owns the SSPI-to-RDPEAR backend and moves a completed CredSSP context into the authentication DVC without adding authentication dependencies to `ironrdp-rdpear`.
+See the connector README for supported operations and interoperability limits.
 
 #### [`crates/ironrdp-session`](./crates/ironrdp-session)
 
-State machines to drive an RDP session.
+State machines to drive an RDP client session.
 
 #### [`crates/ironrdp-input`](./crates/ironrdp-input)
 
@@ -209,10 +302,17 @@ that adds the winit/softbuffer GUI event loop, the clap CLI, the inquire prompts
 
 #### [`crates/ironrdp-daemon`](./crates/ironrdp-daemon)
 
-Internal reusable persistent RDP-session support. It provides local RPC daemon lifecycle and
+Reusable persistent RDP-session support. It provides local RPC daemon lifecycle and
 server handling, retained framebuffer, input and screenshot handling, session log buffering, NOW
 endpoint management, and durable NOW operations. Its RPC schema and transport dependency is
-[`ironrdp-rpc`](./crates/ironrdp-rpc); it is not published.
+[`ironrdp-rpc`](./crates/ironrdp-rpc).
+
+#### [`crates/ironrdp-rpc`](./crates/ironrdp-rpc)
+
+Shared local RPC protocol and transport: typed request/response schema, binary codecs, framed
+messages, Unix-domain-socket and Windows named-pipe transports. Used by `ironrdp-daemon` and its
+local clients (`ironrdp-agent`, `ironrdp-viewer`, `ironrdp-activex`); both endpoints must use
+compatible protocol versions.
 
 #### [`crates/ironrdp-web`](./crates/ironrdp-web)
 
@@ -253,7 +353,7 @@ The extension system works as follows:
 - The backend (e.g., `iron-remote-desktop-rdp`) interprets it meaningfully.
 
 See [`web-client/iron-remote-desktop-rdp`](./web-client/iron-remote-desktop-rdp) for a concrete
-example: RDP-specific capabilities such as `preConnectionBlob`, `displayControl`, `kdcProxyUrl`,
+example: RDP-specific capabilities such as `preConnectionBlob`, `displayControl`, `credentialsCallback`,
 and `enableCredssp` are all delivered as backend extensions, not as base API surface.
 
 #### [`web-client/iron-remote-desktop-rdp`](./web-client/iron-remote-desktop-rdp)
@@ -270,6 +370,27 @@ Web-based frontend using `Svelte` and `Material` frameworks.
 #### [`crates/ironrdp-cliprdr-native`](./crates/ironrdp-cliprdr-native)
 
 Native CLIPRDR backend implementations.
+
+#### [`crates/ironrdp-rdpei-native`](./crates/ironrdp-rdpei-native)
+
+Windows touch and pen injection for RDPEI server consumers.
+Owns native input devices and contact timing without coupling injection to a server runtime or companion process.
+
+#### [`crates/ironrdp-rdptwain-native`](./crates/ironrdp-rdptwain-native)
+
+The local TWAIN backend for the `ironrdp-rdptwain` client: the 64-bit TWAIN 2 data source manager, loaded in process.
+Requests run on a worker thread, so a request that waits for the user does not hold the session loop.
+[`crates/ironrdp-client`](./crates/ironrdp-client) integrates it through its optional `twain` feature.
+
+#### [`crates/ironrdp-rdpeusb-native`](./crates/ironrdp-rdpeusb-native)
+
+nusb backend for the MS-RDPEUSB client, handling device selection, discovery, and USB I/O outside the session loop.
+[`crates/ironrdp-client`](./crates/ironrdp-client) integrates it through its optional `usb` feature.
+
+#### [`crates/ironrdp-rdsext-native`](./crates/ironrdp-rdsext-native)
+
+Backends for the clients of [`crates/ironrdp-rdsext`](./crates/ironrdp-rdsext): a bridge from shared pipes to local Windows pipe servers on a tokio runtime, monitor descriptions built from the Windows display configuration, the ShellExecute redirection URI allow-list and URI launches through the operating system, and MMCSS scheduling on Windows.
+[`crates/ironrdp-client`](./crates/ironrdp-client) integrates the named pipe, notify, and monitor configuration channels through its optional `rdsext` feature, and ShellExecute and RemoteApp auxiliary redirection through its optional `rdsredir` feature.
 
 #### [`crates/ironrdp-cfg`](./crates/ironrdp-cfg)
 
@@ -334,6 +455,16 @@ State machines to drive an RDP connection acceptance sequence
 #### [`crates/ironrdp-server`](./crates/ironrdp-server) (@mihneabuz)
 
 Extendable skeleton for implementing custom RDP servers.
+
+#### [`crates/ironrdp-server-session`](./crates/ironrdp-server-session) (@uchouT)
+
+State machines to drive the server side of an RDP session after the connection sequence.
+
+**Architectural Invariant**: the crate does no I/O and reads no clock or random source itself.
+
+**Architectural Invariant**: the crate holds protocol state only. The transport, the write queue,
+and state that outlives a connection belong to the driver, and so do rules that only manage them.
+The driver passes in what the protocol needs to know about them, such as when a PDU was sent.
 
 #### [`crates/ironrdp-mstsgu`](./crates/ironrdp-mstsgu) (@steffengy)
 
